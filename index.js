@@ -59,6 +59,9 @@ const pool = config.database ? new Pool({ connectionString: config.database, max
 if (pool) pool.on('error', () => console.error('Database pool connection failed.'));
 const storageReady = !!(config.bucket && process.env.R2_ACCOUNT_ID && process.env.R2_ACCESS_KEY_ID && process.env.R2_SECRET_ACCESS_KEY);
 const s3 = storageReady ? new S3Client({ region: 'auto', endpoint: 'https://' + process.env.R2_ACCOUNT_ID + '.r2.cloudflarestorage.com',
+  // Presign before the browser supplies the body. A default CRC32 here would
+  // describe an empty file, so R2 must not receive that automatic checksum.
+  requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED',
   credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY } }) : null;
 const uuid = () => crypto.randomUUID();
 const hash = v => crypto.createHash('sha256').update(v).digest('hex');
@@ -123,17 +126,33 @@ CREATE TABLE IF NOT EXISTS activity (
  detail jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS activity_created ON activity(created_at DESC);
 `;
+// Persist the schema version so each new Vercel instance only checks readiness,
+// instead of rerunning every CREATE TABLE/INDEX and taking the migration lock.
+const SCHEMA_VERSION = 1;
 let initPromise;
+async function schemaReady(db = pool) {
+  try {
+    const result = await q('SELECT version FROM pg_rs_schema WHERE singleton=true', [], db);
+    return result.rows[0]?.version === SCHEMA_VERSION;
+  } catch (e) { if (e.code === '42P01') return false; throw e; }
+}
 async function initDB() {
   if (!pool) fail(503, 'Database is not connected. Configure DATABASE_URL first.');
-  if (!initPromise) initPromise = transaction(async db => {
-    await q("SELECT pg_advisory_xact_lock(731285912)", [], db);
-    await q(SCHEMA, [], db);
+  if (!initPromise) initPromise = (async () => {
+    if (!await schemaReady()) await transaction(async db => {
+      await q('SELECT pg_advisory_xact_lock(731285912)', [], db);
+      // Another instance may have finished setting up while this one waited.
+      const marker = await q("SELECT to_regclass('public.pg_rs_schema') AS name", [], db);
+      if (marker.rows[0].name && await schemaReady(db)) return;
+      await q(SCHEMA, [], db);
+      await q('CREATE TABLE IF NOT EXISTS pg_rs_schema (singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), version integer NOT NULL)', [], db);
+      await q('INSERT INTO pg_rs_schema(singleton,version) VALUES(true,$1) ON CONFLICT(singleton) DO UPDATE SET version=EXCLUDED.version', [SCHEMA_VERSION], db);
+    });
     if (config.adminEmail && config.adminPassword.length > 0) {
-      const exists = await q('SELECT id FROM users WHERE email=$1', [config.adminEmail], db);
-      if (!exists.rowCount) await q("INSERT INTO users(id,email,name,password_hash,role,status) VALUES($1,$2,'Regional Manager',$3,'Regional Manager','approved')", [uuid(), config.adminEmail, await bcrypt.hash(config.adminPassword, 12)], db);
+      const exists = await q('SELECT id FROM users WHERE email=$1', [config.adminEmail]);
+      if (!exists.rowCount) await q("INSERT INTO users(id,email,name,password_hash,role,status) VALUES($1,$2,'Regional Manager',$3,'Regional Manager','approved') ON CONFLICT(email) DO NOTHING", [uuid(), config.adminEmail, await bcrypt.hash(config.adminPassword, 12)]);
     }
-  }).catch(e => { initPromise = null; throw e; });
+  })().catch(e => { initPromise = null; throw e; });
   return initPromise;
 }
 function sessionCookie(token, expiry) {
@@ -384,10 +403,11 @@ app.post('/api/audits', async (req,res) => {
 app.get('/api/audits/:id', async (req,res) => {
   const audit = await accessAudit(req.user,req.params.id);
   const params = isAudit(req.user) ? [audit.id,(page(req)-1)*50] : [audit.id,req.user.id,(page(req)-1)*50];
-  const assignments = (await q(`SELECT a.*,s.name AS store_name,s.code AS store_code,s.area,count(*) OVER()::int AS total
+  const [assignmentResult,photoResult] = await Promise.all([q(`SELECT a.*,s.name AS store_name,s.code AS store_code,s.area,count(*) OVER()::int AS total
     FROM assignments a JOIN stores s ON s.id=a.store_id WHERE a.audit_id=$1
-    ${isAudit(req.user)?'':'AND a.store_id IN (SELECT store_id FROM user_stores WHERE user_id=$2)'} ORDER BY s.area,s.code LIMIT 50 OFFSET $${params.length}`,params)).rows;
-  const photos = (await q("SELECT id,filename FROM photos WHERE audit_id=$1 AND kind='memo' AND state='ready' AND NOT removed ORDER BY created_at",[audit.id])).rows;
+    ${isAudit(req.user)?'':'AND a.store_id IN (SELECT store_id FROM user_stores WHERE user_id=$2)'} ORDER BY s.area,s.code LIMIT 50 OFFSET $${params.length}`,params),
+    q("SELECT id,filename FROM photos WHERE audit_id=$1 AND kind='memo' AND state='ready' AND NOT removed ORDER BY created_at",[audit.id])]);
+  const assignments=assignmentResult.rows,photos=photoResult.rows;
   res.json({audit,assignments,photos,page:page(req),total:assignments[0]?.total||0});
 });
 app.post('/api/audits/:id/assign', async (req,res) => {
@@ -404,9 +424,11 @@ app.post('/api/audits/:id/assign', async (req,res) => {
 });
 app.get('/api/assignments/:id', async (req,res) => {
   const assignment = await accessAssignment(req.user,req.params.id);
-  const photos = (await q("SELECT id,filename,user_id,created_at FROM photos WHERE assignment_id=$1 AND state='ready' AND NOT removed ORDER BY created_at",[assignment.id])).rows;
-  const comments = (await q('SELECT c.*,u.name,u.role FROM comments c JOIN users u ON u.id=c.user_id WHERE assignment_id=$1 ORDER BY created_at DESC LIMIT 50 OFFSET $2',[assignment.id,(page(req)-1)*50])).rows;
-  const revisions = (await q('SELECT r.id,r.version,r.created_at,u.name,jsonb_array_length(r.photos)::int AS photo_count FROM revisions r JOIN users u ON u.id=r.user_id WHERE assignment_id=$1 ORDER BY version DESC LIMIT 30',[assignment.id])).rows;
+  const [photoResult,commentResult,revisionResult] = await Promise.all([
+    q("SELECT id,filename,user_id,created_at FROM photos WHERE assignment_id=$1 AND state='ready' AND NOT removed ORDER BY created_at",[assignment.id]),
+    q('SELECT c.*,u.name,u.role FROM comments c JOIN users u ON u.id=c.user_id WHERE assignment_id=$1 ORDER BY created_at DESC LIMIT 50 OFFSET $2',[assignment.id,(page(req)-1)*50]),
+    q('SELECT r.id,r.version,r.created_at,u.name,jsonb_array_length(r.photos)::int AS photo_count FROM revisions r JOIN users u ON u.id=r.user_id WHERE assignment_id=$1 ORDER BY version DESC LIMIT 30',[assignment.id])]);
+  const photos=photoResult.rows,comments=commentResult.rows,revisions=revisionResult.rows;
   res.json({assignment,photos,comments,revisions,canEdit:isStore(req.user)&&editable(assignment)});
 });
 app.get('/api/assignments/:id/revisions/:version', async (req,res) => {
@@ -486,7 +508,7 @@ app.post('/api/photos/presign', async (req,res) => {
   const photoId = uuid(), date = new Date(), prefix = date.getUTCFullYear()+'/'+String(date.getUTCMonth()+1).padStart(2,'0')+'/'+req.user.id+'/'+auditId+'/'+photoId;
   const staging = 'pending/'+prefix, final = 'photos/'+prefix+'.webp';
   await q('INSERT INTO photos(id,audit_id,assignment_id,user_id,kind,object_key,staging_key,filename,content_type,bytes,max_bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[photoId,auditId,kind==='execution'?assignmentId:null,req.user.id,kind,final,staging,str(req.body.filename,150),type,bytes,max]);
-  const url = await getSignedUrl(s3,new PutObjectCommand({Bucket:config.bucket,Key:staging,ContentType:type}),{expiresIn:300});
+  const url = await getSignedUrl(s3,new PutObjectCommand({Bucket:config.bucket,Key:staging,ContentType:type}),{expiresIn:300,signableHeaders:new Set(['content-type'])});
   res.json({id:photoId,url});
 });
 app.post('/api/photos/:id/complete', async (req,res) => {
@@ -521,12 +543,23 @@ app.post('/api/photos/:id/complete', async (req,res) => {
   });
   res.json({ok:true});
 });
-app.get('/api/photos/:id/view', async (req,res) => {
+async function photoViewURLs(user, photoIds) {
   if(!s3) fail(503,'Photo storage is not configured.');
-  const p = (await q("SELECT * FROM photos WHERE id=$1 AND state='ready'",[id(req.params.id)])).rows[0];
-  if(!p) fail(404,'Photo not found.');
-  if(p.assignment_id) await accessAssignment(req.user,p.assignment_id); else await accessAudit(req.user,p.audit_id);
-  res.json({url:await getSignedUrl(s3,new GetObjectCommand({Bucket:config.bucket,Key:p.object_key}),{expiresIn:300})});
+  const photos = (await q(`SELECT p.id,p.object_key FROM photos p WHERE p.id=ANY($1::uuid[]) AND p.state='ready'
+    AND ($2::boolean OR EXISTS(SELECT 1 FROM assignments a JOIN user_stores us ON us.store_id=a.store_id
+      WHERE us.user_id=$3 AND a.audit_id=p.audit_id AND (p.assignment_id IS NULL OR a.id=p.assignment_id)))`,[photoIds,isAudit(user),user.id])).rows;
+  if(photos.length!==photoIds.length) fail(403,'One or more photos are unavailable or outside your assigned stores.');
+  return Promise.all(photos.map(async p=>({id:p.id,url:await getSignedUrl(s3,new GetObjectCommand({Bucket:config.bucket,Key:p.object_key}),{expiresIn:300})})));
+}
+app.get('/api/photos/urls', async (req,res) => {
+  const photoIds=[...new Set(String(req.query.ids||'').split(',').filter(Boolean))];
+  if(!photoIds.length||photoIds.length>40) fail(400,'Request between 1 and 40 photos at a time.');
+  photoIds.forEach(id);
+  res.json({items:await photoViewURLs(req.user,photoIds)});
+});
+app.get('/api/photos/:id/view', async (req,res) => {
+  const items=await photoViewURLs(req.user,[id(req.params.id)]);
+  res.json({url:items[0].url});
 });
 app.delete('/api/photos/:id', async (req,res) => {
   await transaction(async db => {
@@ -577,6 +610,9 @@ function frontend() {
   'use strict';
   const root = document.getElementById('app');
   const state = { user:null, health:null, stores:[], storageConfigured:false, csv:null, preview:null, route:'', page:1, renderGeneration:0 };
+  let navigationController;
+  const photoURLCache=new Map();
+  const displayDate=new Intl.DateTimeFormat('en-PH',{timeZone:'Asia/Manila',month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'});
   const icons = {
     grid:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     clipboard:'<rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2" width="6" height="4" rx="1"/><path d="m9 13 2 2 4-4"/>',
@@ -596,16 +632,18 @@ function frontend() {
   const admin = () => state.user?.role==='Regional Manager';
   const auditor = () => admin()||state.user?.role==='RS Audit';
   const storeUser = () => ['Store Manager','Store Officer'].includes(state.user?.role);
-  const date = value => new Intl.DateTimeFormat('en-PH',{timeZone:'Asia/Manila',month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'}).format(new Date(value));
+  const date = value => displayDate.format(new Date(value));
   const labels = {not_submitted:'Not submitted',pending_review:'Pending review',needs_correction:'Needs correction',verified:'Executed / Verified'};
   const badge = (status,text) => '<span class="badge '+esc(status)+'">'+esc(text||labels[status]||status)+'</span>';
   const button = (text,action,cls='',ico='') => '<button class="btn '+cls+'" data-action="'+action+'">'+(ico?icon(ico):'')+text+'</button>';
   async function api(path,options={}) {
     const headers = {...options.headers};
+    const signal=options.signal || (!options.method || options.method==='GET' ? navigationController?.signal : undefined);
     if(options.body && typeof options.body!=='string') { headers['Content-Type']='application/json'; options.body=JSON.stringify(options.body); }
     if(state.user?.csrf) headers['X-CSRF-Token']=state.user.csrf;
-    const r = await fetch('/api'+path,{...options,headers,credentials:'same-origin',cache:'no-store'});
+    const r = await fetch('/api'+path,{...options,headers,signal,credentials:'same-origin',cache:'no-store'});
     const body = await r.json().catch(()=>({error:'The server returned an unreadable response.'}));
+    if(signal?.aborted)throw new DOMException('Navigation cancelled.','AbortError');
     if(!r.ok) { if(r.status===401 && state.user && !path.startsWith('/auth/')) {state.user=null;location.hash='#/login';} throw new Error(body.error||'Request failed.'); }
     return body;
   }
@@ -625,9 +663,24 @@ function frontend() {
     const nav=[['dashboard','grid','Overview'],['audits','clipboard',auditor()?'Retail standards':'My retail standards']];
     if(admin()) nav.push(['stores','store','Store directory'],['users','users','Account approvals'],['activity','clock','Activity log'],['settings','settings','Setup & maintenance']);
     const active=state.route.split('/')[0]||'dashboard';
+    const main=document.getElementById('main');
+    if(main){
+      main.innerHTML=content;
+      document.querySelectorAll('.nav a').forEach(link=>{
+        const selected=link.getAttribute('href')==='#/'+active;
+        link.classList.toggle('active',selected);
+        if(selected)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
+      });
+      const breadcrumb=document.querySelector('.topbar > small.muted');
+      if(breadcrumb)breadcrumb.textContent='Retail operations / '+(nav.find(x=>x[0]===active)?.[2]||'Execution details');
+      document.querySelector('.sidebar').classList.remove('open');
+      state.visibleRoute=state.route;
+      return;
+    }
     root.innerHTML='<div class="shell"><aside class="sidebar"><a class="brand" href="#/dashboard"><span class="mark">PG</span><span><strong>RS Execution</strong><small>RETAIL STANDARDS</small></span></a><div class="nav-label">WORKSPACE</div><nav class="nav">'+nav.map(([path,ico,label])=>'<a href="#/'+path+'" class="'+(active===path?'active':'')+'">'+icon(ico)+label+'</a>').join('')+' </nav><div class="side-bottom"><div class="user-row"><span class="avatar">'+esc(state.user.name.split(' ').map(x=>x[0]).slice(0,2).join(''))+'</span><div><strong style="font-size:12px">'+esc(state.user.name)+'</strong><small>'+esc(state.user.role)+'</small></div></div><button class="logout" data-action="logout">Sign out →</button></div></aside><div class="workspace"><header class="topbar"><button class="mobile-menu" data-action="menu" aria-label="Toggle navigation">'+icon('menu')+'</button><span class="mobile-brand">PG RS Execution</span><small class="muted">Retail operations / '+esc(nav.find(x=>x[0]===active)?.[2]||'Execution details')+'</small><div class="top-right"><small class="muted">'+new Intl.DateTimeFormat('en-PH',{timeZone:'Asia/Manila',month:'short',day:'numeric',year:'numeric'}).format(new Date())+'</small><span class="online"><span class="dot"></span>Philippine time</span><button class="btn btn-small" id="install" hidden>Install app</button></div></header><div id="offline" class="offline" '+(navigator.onLine?'hidden':'')+'>You’re offline. Reconnect to load or save changes.</div><main class="main" id="main">'+content+'</main></div></div>';
     const dismiss=document.createElement('button');dismiss.className='mobile-dismiss';dismiss.dataset.action='menu';dismiss.setAttribute('aria-label','Close navigation');dismiss.textContent='×';document.querySelector('.sidebar').prepend(dismiss);
     const shade=document.createElement('button');shade.className='drawer-shade';shade.dataset.action='menu';shade.setAttribute('aria-label','Close navigation');document.querySelector('.shell').prepend(shade);
+    state.visibleRoute=state.route;
     wireInstall();
   }
   function authPage(register=false) {
@@ -635,7 +688,7 @@ function frontend() {
     root.innerHTML='<div class="auth-page"><section class="auth-story"><a class="brand" href="#/login"><span class="mark">PG</span><span><strong>RS Execution</strong><small>RETAIL STANDARDS</small></span></a><div class="auth-copy"><div class="eyebrow">ONE STANDARD. EVERY STORE.</div><h1>Great execution<br>starts with<br><em>clear standards.</em></h1><p>Bring every instruction, store execution and review together in one place.</p><div class="auth-features"><div>Clear instructions<br>and deadlines</div><div>Photo evidence<br>from every store</div><div>Visibility across<br>your entire area</div></div></div><div class="auth-footer">PG RS EXECUTION · BUILT FOR YOUR DAILY OPERATIONS</div></section><section class="auth-form"><div class="auth-inner"><div class="eyebrow" style="margin-bottom:15px">'+(register?'JOIN YOUR TEAM':'WELCOME BACK')+'</div><h2>'+(register?'Request an account':'Sign in to your workspace')+'</h2><p class="muted">'+(register?'Your Regional Manager will approve your position and store access.':'Monitor standards. Capture execution. Keep stores aligned.')+'</p>'+
       (!configured?'<div class="notice"><strong>Your workspace is ready to connect.</strong><br>Configure the cloud database before creating accounts or signing in.</div><div class="checklist"><span>1. Connect Neon with DATABASE_URL</span><span>2. Set APP_ORIGIN to your website address</span><span>3. Set ADMIN_EMAIL and ADMIN_PASSWORD</span><span>4. Connect your private Cloudflare R2 bucket</span></div><p class="muted" style="font-size:12px">Setup details are included at the beginning of index.js. No sample accounts or records are created.</p>':
       '<form id="'+(register?'register':'login')+'">'+(register?field('Full name','name','text','','required maxlength="100" autocomplete="name"'):'')+field('Email address','email','email','','required autocomplete="email"')+field('Password','password','password','','required '+(register?'minlength="12" maxlength="72" ':'')+'autocomplete="'+(register?'new-password':'current-password')+'"')+(register?select('Requested position','role',['Store Manager','Store Officer','Area Manager','RS Audit'])+'<div id="registration-stores"><div class="field"><label for="store-search">Find your store</label><input id="store-search" placeholder="Search area, store ID or store name"></div><div id="store-picker"></div></div><p class="muted" style="font-size:11px">Use at least 12 characters for your password. Store users select one store; Area Managers can select multiple stores.</p>':'')+'<button class="btn btn-yellow" type="submit">'+(register?'Request access':'Sign in')+icon('arrow')+'</button></form><div class="auth-switch">'+(register?'Already approved? <a href="#/login">Sign in</a>':'New to PG RS Execution? <a href="#/register">Request an account</a>')+'</div>')+'</div></section></div>';
-    if(register&&configured) mountStorePicker(document.getElementById('store-picker'),[],'single');
+    if(register&&configured) mountStorePicker(document.getElementById('store-picker'),[],'single').catch(e=>{if(e.name!=='AbortError'&&document.getElementById('register'))errorIn(document.getElementById('register'),e);});
   }
   async function fetchStores(search='') {let all=[],p=1;while(true){const rows=await api('/public/stores?search='+encodeURIComponent(search)+'&page='+p);all.push(...rows);if(rows.length<100)break;p++;}return all;}
   async function mountStorePicker(container,selected=[],mode='multiple',search='') {
@@ -653,11 +706,19 @@ function frontend() {
   }
   function taskCards(items){return items.length?'<div class="grid">'+items.map(t=>{const pct=Math.round(t.verified_count/Math.max(1,t.store_count)*100);return '<article class="task"><div class="actions">'+badge(t.verified_count===t.store_count?'verified':new Date(t.deadline)<new Date()?'overdue':'pending_review',t.verified_count===t.store_count?'Completed':new Date(t.deadline)<new Date()?'Past original deadline':'In progress')+'</div><h3>'+esc(t.title)+'</h3><p class="desc">'+esc(t.instructions)+'</p><p>'+icon('clock').replace('<svg ','<svg style="width:13px;height:13px;vertical-align:middle;margin-right:4px" ')+' Due '+esc(date(t.deadline))+'</p><div><div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:9px"><span>'+t.verified_count+' / '+t.store_count+' stores verified</span><strong>'+pct+'%</strong></div><div class="progress"><span style="width:'+pct+'%"></span></div></div><div class="taskfoot"><span class="muted">'+esc(t.creator)+'</span><a href="#/audits/'+t.id+'">View standard →</a></div></article>';}).join('')+'</div>':'<div class="panel">'+empty('Your standards start here',auditor()?'Create your first retail standard and assign it to stores.':'Retail standards assigned to your store will appear here.',auditor()?button('Create retail standard','new-audit','btn-primary','plus'):'')+'</div>';}
   async function audits(){const r=await api('/audits?page='+state.page);shell(head('Retail standards','Every instruction, deadline and execution in one place.',auditor()?button('Create retail standard','new-audit','btn-primary','plus'):'')+taskCards(r.items)+pager(state.page,r.total,12));setPagerLimits(state.page,r.total,12);}
+  function storeResults(r){
+    return (r.items.length?'<div class="table-wrap"><table><thead><tr><th>Area</th><th>Store ID</th><th>Store name</th><th>Status</th><th></th></tr></thead><tbody>'+r.items.map(s=>'<tr><td>'+esc(s.area)+'</td><td class="code">'+esc(s.code)+'</td><td><strong>'+esc(s.name)+'</strong></td><td>'+badge(s.active?'approved':'rejected',s.active?'Active':'Inactive')+'</td><td>'+button('Manage','edit-store:'+s.id,'btn-small')+'</td></tr>').join('')+'</tbody></table></div>':empty('Add your store network','Import a CSV with Area, Store ID and Store Name, or add stores individually.',button('Import store list','import','btn-primary','upload')))+pager(state.page,r.total);
+  }
   async function stores(){
     const search=state.storeSearch||'',r=await api('/admin/stores?page='+state.page+'&search='+encodeURIComponent(search));state.storeRows=r.items;
+    const existingResults=document.getElementById('store-results');
+    if(existingResults){
+      existingResults.innerHTML=storeResults(r);
+      document.getElementById('store-count').textContent=r.total+' stores · active and inactive';
+      setPagerLimits(state.page,r.total);return;
+    }
     shell(head('Store directory','Manage your areas and stores. Changes stay connected to their history.',button('Import stores','import','btn-yellow','upload')+button('Add store','add-store','btn-primary','plus'))+
-      '<div class="panel"><div class="toolbar"><input class="search" id="directory-search" aria-label="Search stores" placeholder="Search area, store ID or store name" value="'+esc(search)+'"><span class="muted" style="font-size:12px;align-self:center">'+r.total+' stores · active and inactive</span></div>'+
-      (r.items.length?'<div class="table-wrap"><table><thead><tr><th>Area</th><th>Store ID</th><th>Store name</th><th>Status</th><th></th></tr></thead><tbody>'+r.items.map(s=>'<tr><td>'+esc(s.area)+'</td><td class="code">'+esc(s.code)+'</td><td><strong>'+esc(s.name)+'</strong></td><td>'+badge(s.active?'approved':'rejected',s.active?'Active':'Inactive')+'</td><td>'+button('Manage','edit-store:'+s.id,'btn-small')+'</td></tr>').join('')+'</tbody></table></div>':empty('Add your store network','Import a CSV with Area, Store ID and Store Name, or add stores individually.',button('Import store list','import','btn-primary','upload')))+pager(state.page,r.total)+'</div><div class="notice info"><strong>Built to change with your network.</strong> Store IDs match imports to existing records. Renaming a store preserves its history; deactivation keeps historical records available.</div>');setPagerLimits(state.page,r.total);
+      '<div class="panel"><div class="toolbar"><input class="search" id="directory-search" aria-label="Search stores" placeholder="Search area, store ID or store name" value="'+esc(search)+'"><span class="muted" id="store-count" style="font-size:12px;align-self:center">'+r.total+' stores · active and inactive</span></div><div id="store-results">'+storeResults(r)+'</div></div><div class="notice info"><strong>Built to change with your network.</strong> Store IDs match imports to existing records. Renaming a store preserves its history; deactivation keeps historical records available.</div>');setPagerLimits(state.page,r.total);
   }
   function importModal(){state.csv=null;state.preview=null;modal('Import your store list','<div class="step-label">STEP 1 OF 2 · SELECT & VALIDATE</div><p class="muted" style="font-size:13px">Upload a UTF-8 CSV using these three columns, in this order.</p><div class="table-wrap" style="margin-bottom:20px"><table><thead><tr><th>Area</th><th>Store ID</th><th>Store Name</th></tr></thead><tbody><tr><td>Metro Manila</td><td class="code">001</td><td>Example Store</td></tr></tbody></table></div><div class="dropzone">'+icon('upload')+'<br><label class="btn btn-primary file-label">Choose CSV file<input type="file" id="store-csv" accept=".csv,text/csv" hidden></label><p>Up to 2,000 stores · 1 MB maximum</p></div><p class="muted" style="font-size:12px">From Excel, choose <strong>Save As → CSV UTF-8</strong>. Format Store ID as text to preserve leading zeros.</p><div class="notice info" style="margin:0">Matching Store IDs update Area and Store Name. New IDs add stores. Existing inactive stores stay inactive. Stores missing from the file are kept.</div><div id="import-result"></div>',true);}
   async function importPreview(file){
@@ -674,7 +735,31 @@ function frontend() {
     shell('<a class="back" href="#/audits">'+icon('back')+'Retail standards</a>'+head(esc(a.title),'Deadline: '+esc(date(a.deadline))+' · Philippine time',auditor()?button('Assign stores','assign-stores','', 'store'):'')+'<div class="panel"><div class="eyebrow" style="margin-bottom:15px">EXECUTION INSTRUCTIONS</div><p class="instructions">'+esc(a.instructions)+'</p><div class="panelhead" style="margin-top:25px"><h3 style="margin:0">Memo attachments</h3>'+(auditor()?button('Attach memo pictures','upload-memo','btn-small','upload'):'')+'</div><div class="photos" id="memo-photos">'+(r.photos.length?photoCards(r.photos,false):'<p class="muted" style="font-size:12px">No memo pictures attached.</p>')+'</div></div><div class="panel"><div class="panelhead"><div><h2>Store execution</h2><p>Review progress and open each store’s shared submission</p></div></div><div class="table-wrap"><table><thead><tr><th>Store</th><th>Area</th><th>Status</th><th>Submission</th><th></th></tr></thead><tbody>'+r.assignments.map(s=>'<tr><td><strong>'+esc(s.store_name)+'</strong><small>'+esc(s.store_code)+'</small></td><td>'+esc(s.area)+'</td><td>'+badge(s.status)+(s.status!=='verified'&&new Date(s.correction_deadline||a.deadline)<new Date()?' '+badge('overdue','Overdue'):'')+'</td><td>'+esc(s.submitted_at?date(s.submitted_at):'Not yet submitted')+(s.correction_deadline?'<small>Correction due '+esc(date(s.correction_deadline))+'</small>':'')+'</td><td><a class="btn btn-small" href="#/assignments/'+s.id+'">Open '+icon('arrow')+'</a></td></tr>').join('')+'</tbody></table></div>'+pager(state.page,r.total)+'</div>');setPagerLimits(state.page,r.total);loadPhotos(r.photos);
   }
   function photoCards(photos,remove){return photos.map(p=>'<div class="photo" data-photo="'+p.id+'"><img data-photo-img="'+p.id+'" alt="'+esc(p.filename)+'" loading="lazy"><div><span>'+esc(p.filename)+'</span>'+(remove?'<button data-action="remove-photo:'+p.id+'" aria-label="Remove '+esc(p.filename)+'">Remove</button>':'')+'</div></div>').join('');}
-  async function loadPhotos(photos){for(const p of photos){try{const {url}=await api('/photos/'+p.id+'/view');document.querySelectorAll('[data-photo-img="'+p.id+'"]').forEach(img=>{img.src=url;img.onclick=()=>modal(p.filename,'<img class="full" alt="'+esc(p.filename)+'" src="'+esc(url)+'">',true);});}catch(e){document.querySelector('[data-photo="'+p.id+'"]')?.setAttribute('title',e.message);}}}
+  async function loadPhotos(photos){
+    const signal=navigationController?.signal;
+    const attach=(photo,url)=>document.querySelectorAll('[data-photo-img="'+photo.id+'"]').forEach(img=>{
+      img.decoding='async';img.src=url;
+      img.onclick=()=>modal(photo.filename,'<img class="full" alt="'+esc(photo.filename)+'" src="'+esc(url)+'">',true);
+    });
+    const missing=[];
+    for(const photo of photos){
+      const cached=photoURLCache.get(photo.id);
+      if(cached&&cached.expires>Date.now())attach(photo,cached.url);else missing.push(photo);
+    }
+    let cursor=0;
+    async function worker(){
+      while(cursor<missing.length&&!signal?.aborted){
+        const batch=missing.slice(cursor,cursor+40);cursor+=40;
+        try{
+          const response=await api('/photos/urls?ids='+batch.map(p=>p.id).join(','),{signal});
+          const byId=new Map(response.items.map(p=>[p.id,p.url]));
+          for(const photo of batch){const url=byId.get(photo.id);if(url){photoURLCache.set(photo.id,{url,expires:Date.now()+240000});attach(photo,url);}}
+          while(photoURLCache.size>500)photoURLCache.delete(photoURLCache.keys().next().value);
+        }catch(e){if(e.name==='AbortError')return;batch.forEach(p=>document.querySelector('[data-photo="'+p.id+'"]')?.setAttribute('title',e.message));}
+      }
+    }
+    await Promise.all([worker(),worker()]);
+  }
   async function assignmentDetail(assignmentId){
     const r=await api('/assignments/'+assignmentId+'?page='+state.page);state.assignment=r;const a=r.assignment;
     shell('<a class="back" href="#/audits/'+a.audit_id+'">'+icon('back')+esc(a.title)+'</a>'+head(esc(a.store_name),esc(a.area)+' · '+esc(a.store_code)+' · Shared store submission',badge(a.status))+
@@ -687,39 +772,78 @@ function frontend() {
   async function activity(){const rows=await api('/admin/activity?page='+state.page);shell(head('Activity log','Account decisions, store changes and execution history.')+'<div class="panel">'+(rows.length?'<div class="table-wrap"><table><thead><tr><th>Activity</th><th>By</th><th>When · Philippine time</th><th>Details</th></tr></thead><tbody>'+rows.map(x=>'<tr><td>'+esc(x.action.replace(/_/g,' '))+'</td><td>'+esc(x.name||'System')+'</td><td>'+esc(date(x.created_at))+'</td><td><small style="max-width:300px;overflow-wrap:anywhere">'+esc(JSON.stringify(x.detail))+'</small></td></tr>').join('')+'</tbody></table></div>':empty('No recorded activity','Administrative actions will appear here.'))+pager(state.page,rows.length===50?state.page*50+1:(state.page-1)*50+rows.length)+'</div>');setPagerLimits(state.page,rows.length===50?state.page*50+1:(state.page-1)*50+rows.length);}
   async function settings(){const h=await api('/health');shell(head('Setup & maintenance','Cloud connections, private storage and workspace housekeeping.')+'<div class="panel"><h2>Connection status</h2><div class="checklist">'+[['Neon PostgreSQL',h.databaseConfigured],['Cloudflare R2',h.storageConfigured],['Application origin',h.originConfigured],['Admin bootstrap configuration',h.adminConfigured]].map(([n,ok])=>'<span>'+n+' '+badge(ok?'approved':'pending',ok?'Configured':'Needs setup')+'</span>').join('')+'</div><p class="muted" style="font-size:12px">Configured means environment settings are present. An actual upload verifies the storage connection.</p></div><div class="panel"><h2>Store import format</h2><p class="muted" style="font-size:13px">CSV UTF-8 with the columns <strong>Area, Store ID, Store Name</strong>. Matching Store IDs update records. Omitted stores are preserved.</p>'+button('Import store list','import','btn-yellow','upload')+'</div><div class="panel"><h2>Upload housekeeping</h2><p class="muted" style="font-size:13px">Remove abandoned uploads older than 24 hours and expired sessions. Submitted photo history is preserved.</p>'+button('Run cleanup','cleanup')+'</div><div class="notice">Before launch: configure database backups and your photo retention policy. Email password resets and automated maintenance scheduling still need to be connected.</div>');}
   const toUTC = value => value?new Date(value+':00+08:00').toISOString():null;
+  let compressionPromise;
+  function loadCompression(){
+    if(window.imageCompression)return Promise.resolve(window.imageCompression);
+    if(!compressionPromise)compressionPromise=new Promise((resolve,reject)=>{
+      const script=document.createElement('script');script.src='/compression.js';
+      script.onload=()=>resolve(window.imageCompression);
+      script.onerror=()=>{compressionPromise=null;script.remove();reject(new Error('Could not load photo tools. Check your connection and retry.'));};
+      document.head.append(script);
+    });
+    return compressionPromise;
+  }
   async function showUpload(kind){
+    loadCompression().catch(()=>{});
     const auditId=kind==='memo'?state.audit.audit.id:state.assignment.assignment.audit_id;
     modal(kind==='memo'?'Attach memo pictures':'Add execution photos','<p class="muted" style="font-size:13px">Photos are compressed on this device, previewed, then uploaded securely.</p><label class="checkbox"><input type="checkbox" id="detail-quality">Detail mode · up to 2400px / 2 MB per photo</label><div class="dropzone">'+icon('upload')+'<br><label class="btn btn-primary file-label">Choose pictures<input id="photo-files" type="file" accept="image/*" multiple hidden></label> <label class="btn file-label">Take a photo<input id="camera-file" type="file" accept="image/*" capture="environment" hidden></label><p>Standard mode: up to 1600px / 500 KB · aim for 200–300 KB</p></div><div id="upload-list" aria-live="polite"></div><div class="actions">'+button('Done','upload-done','btn-yellow')+'</div>');state.upload={kind,auditId,assignmentId:kind==='execution'?state.assignment.assignment.id:null,busy:false};
   }
   function previewImage(file){return new Promise(resolve=>{const url=URL.createObjectURL(file);modal('Check photo clarity','<div class="upload-preview"><img src="'+url+'" alt="Compressed photo preview"><div><strong>'+esc(file.name)+'</strong><p class="muted" style="font-size:12px">'+Math.round(file.size/1024)+' KB · Open the photo to inspect details.</p></div></div><img src="'+url+'" class="full" style="max-height:45dvh;margin-bottom:18px" alt="Photo detail preview"><div class="actions"><button class="btn btn-yellow" id="accept-photo">Upload this photo</button><button class="btn" id="skip-photo">Skip photo</button></div>',true);const finish=value=>{URL.revokeObjectURL(url);closeModal();resolve(value);};document.getElementById('accept-photo').onclick=()=>finish(true);document.getElementById('skip-photo').onclick=()=>finish(false);document.querySelector('.modal .close').onclick=()=>finish(false);});}
-  async function uploadFiles(files){
+  async function uploadFiles(files,retry=false){
     if(state.upload?.busy)return;
-    const context={...state.upload},detail=document.getElementById('detail-quality').checked;
-    state.upload.busy=true;
-    for(const original of files){
+    const context={kind:state.upload.kind,auditId:state.upload.auditId,assignmentId:state.upload.assignmentId};
+    const detail=retry?state.upload.detail:document.getElementById('detail-quality').checked;
+    state.upload.detail=detail;state.upload.busy=true;
+    const failures=[];let completed=0;
+    for(const input of files){
+      const job=retry?input:{original:input};const original=job.original;
       try{
         if(!original.type.startsWith('image/'))throw new Error('Choose an image file.');
         if(original.size>25*1024*1024)throw new Error('Original photos must be smaller than 25 MB.');
-        toast('Compressing '+original.name+'…');
-        const file=await imageCompression(original,{maxSizeMB:detail?1.8:.29,maxWidthOrHeight:detail?2400:1600,useWebWorker:true,initialQuality:.8,fileType:'image/webp',preserveExif:false,libURL:location.origin+'/compression.js'});
-        if(!await previewImage(file))continue;
+        if(!job.file){
+          toast('Compressing '+original.name+'…');
+          const compressImage=await loadCompression();
+          job.file=await compressImage(original,{maxSizeMB:detail?1.8:.29,maxWidthOrHeight:detail?2400:1600,useWebWorker:true,initialQuality:.8,fileType:'image/webp',preserveExif:false,libURL:location.origin+'/compression.js'});
+        }
+        const file=job.file;
+        if(!job.approved){if(!await previewImage(file))continue;job.approved=true;}
         modal('Uploading photo','<p>'+esc(original.name)+'</p><progress id="upload-progress" max="100" value="0" style="width:100%"></progress><p class="muted" style="font-size:12px" id="upload-stage">Uploading directly to private storage…</p>');
         document.querySelector('.modal .close').disabled=true;
-        const signed=await api('/photos/presign',{method:'POST',body:{...context,bytes:file.size,contentType:file.type,filename:original.name,detail}});
-        await new Promise((resolve,reject)=>{const xhr=new XMLHttpRequest();xhr.open('PUT',signed.url);xhr.timeout=120000;xhr.setRequestHeader('Content-Type',file.type);xhr.upload.onprogress=e=>{if(e.lengthComputable)document.getElementById('upload-progress').value=e.loaded/e.total*100;};xhr.onload=()=>xhr.status>=200&&xhr.status<300?resolve():reject(new Error('Storage rejected the upload. Check bucket CORS or retry.'));xhr.onerror=()=>reject(new Error('Upload interrupted. Reconnect and select the photo again.'));xhr.ontimeout=()=>reject(new Error('Upload timed out. Please retry.'));xhr.send(file);});
+        if(!job.signed||(!job.uploaded&&job.signed.expires<Date.now())){
+          job.signed=await api('/photos/presign',{method:'POST',body:{...context,bytes:file.size,contentType:file.type,filename:original.name,detail}});
+          job.signed.expires=Date.now()+240000;job.uploaded=false;
+        }
+        if(!job.uploaded)await new Promise((resolve,reject)=>{
+          const xhr=new XMLHttpRequest();xhr.open('PUT',job.signed.url);xhr.timeout=120000;xhr.setRequestHeader('Content-Type',file.type);
+          xhr.upload.onprogress=e=>{if(e.lengthComputable)document.getElementById('upload-progress').value=e.loaded/e.total*100;};
+          xhr.onload=()=>{
+            if(xhr.status>=200&&xhr.status<300){job.uploaded=true;resolve();return;}
+            const code=/<Code>([^<]+)<\/Code>/.exec(xhr.responseText||'')?.[1];
+            reject(new Error('Storage rejected the upload (HTTP '+xhr.status+(code?' · '+code:'')+'). '+(xhr.status===403?'Ask your admin to check the R2 bucket permissions and signing credentials.':'Retry the photo; if it persists, contact your admin.')));
+          };
+          xhr.onerror=()=>reject(new Error(navigator.onLine?(auditor()?'The browser could not reach R2. Check bucket CORS allows '+location.origin+' with PUT and Content-Type, and verify your R2 credentials.':'Photo storage could not be reached. Retry, or ask your admin to check the storage connection.'):'You are offline. Reconnect and retry this photo.'));
+          xhr.ontimeout=()=>reject(new Error('Upload timed out. Your photo is kept here so you can retry.'));
+          xhr.send(file);
+        });
         document.getElementById('upload-stage').textContent='Verifying and saving your photo…';
-        await api('/photos/'+signed.id+'/complete',{method:'POST',body:{}});
-        toast(original.name+' uploaded.');
-      }catch(e){toast(original.name+': '+e.message);}
+        await api('/photos/'+job.signed.id+'/complete',{method:'POST',body:{}});completed++;
+      }catch(e){job.error=e.message;failures.push(job);}
     }
-    state.upload.busy=false;closeModal();await render();
+    state.upload.busy=false;state.upload.failed=failures;
+    closeModal();await render();
+    if(failures.length){
+      modal('Some photos need another try','<p class="muted" style="font-size:13px">'+completed+' uploaded · '+failures.length+' failed. Failed photos are kept in this window for retry.</p><div class="formerror">'+failures.map(job=>'<strong>'+esc(job.original.name)+'</strong><br>'+esc(job.error)).join('<br><br>')+'</div><div class="actions">'+button('Retry failed photos','retry-uploads','btn-yellow','upload')+button('Close','upload-done')+'</div>');
+    }else{state.upload=null;if(completed)toast(completed+' photo'+(completed===1?'':'s')+' uploaded successfully.');}
   }
   async function render(){
     const route=(location.hash.replace(/^#\/?/,'')||'dashboard');state.route=route;
-    if(!state.user){authPage(route==='register');return;}
+    navigationController?.abort();
+    navigationController=new AbortController();
     const generation=++state.renderGeneration;
+    if(!state.user){authPage(route==='register');return;}
     try{
-      if(!document.getElementById('main'))shell('<div class="loading"><span class="spinner"></span>Loading your workspace…</div>');
+      if(!document.getElementById('main')||state.visibleRoute!==route)shell('<div class="panel"><div class="loading" role="status"><span class="spinner"></span>Loading '+esc(({dashboard:'overview',audits:'retail standards',stores:'store directory',users:'account approvals',activity:'activity log',settings:'settings',assignments:'execution details'})[route.split('/')[0]]||'your workspace')+'…</div></div>');
+      document.getElementById('main')?.setAttribute('aria-busy','true');
       if(route==='dashboard')await dashboard();
       else if(route==='audits')await audits();
       else if(route.startsWith('audits/'))await auditDetail(route.split('/')[1]);
@@ -729,13 +853,14 @@ function frontend() {
       else if(admin()&&route==='activity')await activity();
       else if(admin()&&route==='settings')await settings();
       else {location.hash='#/dashboard';}
-    }catch(e){if(generation===state.renderGeneration)shell('<div class="panel">'+empty('Could not load this page',esc(e.message),button('Try again','refresh','btn-primary'))+'</div>');}
+    }catch(e){if(e.name!=='AbortError'&&generation===state.renderGeneration)shell('<div class="panel">'+empty('Could not load this page',esc(e.message),button('Try again','refresh','btn-primary'))+'</div>');}
+    finally{if(generation===state.renderGeneration)document.getElementById('main')?.removeAttribute('aria-busy');}
   }
   document.addEventListener('submit',async event=>{
     const form=event.target;if(!form.id)return;event.preventDefault();const submit=form.querySelector('[type="submit"]');if(submit?.disabled)return;if(submit)submit.disabled=true;
     try{
       const data=Object.fromEntries(new FormData(form));const storeIds=[...form.querySelectorAll('[name="storeIds"]:checked')].map(x=>x.value);
-      if(form.id==='login'){await api('/auth/login',{method:'POST',body:data});await loadMe();location.hash='#/dashboard';await render();}
+      if(form.id==='login'){await api('/auth/login',{method:'POST',body:data});await loadMe();if(location.hash==='#/dashboard')await render();else location.hash='#/dashboard';}
       else if(form.id==='register'){await api('/auth/register',{method:'POST',body:{...data,storeIds}});location.hash='#/login';toast('Account requested. Please wait for admin approval.');}
       else if(form.id==='store-form'){await api('/admin/stores'+(form.dataset.id?'/'+form.dataset.id:''),{method:form.dataset.id?'PATCH':'POST',body:{...data,active:form.elements.active?.checked??true}});closeModal();toast('Store saved.');await render();}
       else if(form.id==='user-form'){await api('/admin/users/'+form.dataset.id,{method:'PATCH',body:{...data,storeIds}});closeModal();toast('Account access updated.');await render();}
@@ -750,9 +875,9 @@ function frontend() {
     const target=event.target.closest('[data-action]');if(!target)return;const [action,value]=target.dataset.action.split(':');
     if(target.disabled)return;
     try{
-      if(action==='close'){if(state.upload?.busy){toast('Finish or skip the current photo first.');return;}closeModal();}
+      if(action==='close'){if(state.upload?.busy){toast('Finish or skip the current photo first.');return;}state.upload=null;closeModal();}
       else if(action==='menu')document.querySelector('.sidebar').classList.toggle('open');
-      else if(action==='logout'){await api('/auth/logout',{method:'POST',body:{}});state.user=null;location.hash='#/login';authPage();}
+      else if(action==='logout'){await api('/auth/logout',{method:'POST',body:{}});navigationController?.abort();photoURLCache.clear();state.user=null;location.hash='#/login';authPage();}
       else if(action==='refresh')await render();
       else if(action==='page'){state.page=Math.max(1,Number(value));await render();}
       else if(action==='import')importModal();
@@ -764,7 +889,8 @@ function frontend() {
       else if(action==='assign-stores'){modal('Assign additional stores','<form id="assign-form"><p class="muted" style="font-size:12px">Existing assignments and deadlines remain. Select stores to add.</p><div id="assign-picker"></div><button type="submit" class="btn btn-primary" style="margin-top:18px">Assign selected stores</button></form>');await mountStorePicker(document.getElementById('assign-picker'));}
       else if(action==='upload-memo')await showUpload('memo');
       else if(action==='upload-execution')await showUpload('execution');
-      else if(action==='upload-done'){if(!state.upload?.busy){closeModal();await render();}}
+      else if(action==='upload-done'){if(!state.upload?.busy){state.upload=null;closeModal();await render();}}
+      else if(action==='retry-uploads'){const failed=state.upload?.failed;if(failed?.length)await uploadFiles(failed,true);}
       else if(action==='remove-photo'){modal('Remove execution photo?','<p class="muted">The photo will be removed from the current submission. Previously submitted versions remain in history.</p>'+button('Remove photo','confirm-remove:'+value,'btn-danger'));}
       else if(action==='confirm-remove'){target.disabled=true;await api('/photos/'+value,{method:'DELETE'});closeModal();await render();toast('Photo removed. Submit the updated evidence for review.');}
       else if(action==='submit-execution'){target.disabled=true;await api('/assignments/'+state.assignment.assignment.id+'/submit',{method:'POST',body:{version:state.assignment.assignment.version}});await render();toast('Submitted to RS Audit for review.');}
@@ -776,7 +902,11 @@ function frontend() {
   });
   let searchTimer;
   document.addEventListener('input',event=>{
-    if(event.target.id==='directory-search'){clearTimeout(searchTimer);const input=event.target;searchTimer=setTimeout(async()=>{state.storeSearch=input.value;state.page=1;const caret=input.selectionStart;await render();const next=document.getElementById('directory-search');next?.focus();next?.setSelectionRange(caret,caret);},400);}
+    if(event.target.id==='directory-search'){
+      clearTimeout(searchTimer);navigationController?.abort();state.storeSearch=event.target.value;state.page=1;
+      document.getElementById('store-count').textContent='Searching…';
+      searchTimer=setTimeout(()=>render(),300);
+    }
     if(event.target.id==='store-search'){const value=event.target.value.trim().toLowerCase();document.querySelectorAll('#store-picker .store-checks label').forEach(label=>{label.hidden=!label.textContent.toLowerCase().includes(value);});}
   });
   document.addEventListener('change',async event=>{
@@ -797,7 +927,7 @@ function frontend() {
   window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;wireInstall();});
   window.addEventListener('online',()=>{const e=document.getElementById('offline');if(e)e.hidden=true;});
   window.addEventListener('offline',()=>{const e=document.getElementById('offline');if(e)e.hidden=false;});
-  window.addEventListener('hashchange',()=>{if(state.upload?.busy){toast('An upload is in progress.');return;}closeModal();state.page=1;render();});
+  window.addEventListener('hashchange',()=>{if(state.upload?.busy){toast('An upload is in progress.');return;}clearTimeout(searchTimer);closeModal();state.page=1;render();});
   window.addEventListener('beforeunload',event=>{if(state.upload?.busy){event.preventDefault();event.returnValue='';}});
   async function loadMe(){const me=await api('/me');state.user=me.user;state.stores=me.stores;state.storageConfigured=me.storageConfigured;}
   async function init(){root.innerHTML='<div class="loading"><span class="spinner"></span>Opening PG RS Execution…</div>';try{state.health=await api('/health');if(state.health.databaseConfigured){try{await loadMe();}catch{state.user=null;}}await render();}catch(e){root.innerHTML='<div class="loading">'+esc(e.message)+'</div>';}if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});}
@@ -805,8 +935,8 @@ function frontend() {
 }
 
 const CLIENT = '('+frontend.toString()+')();';
-const HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#10294c"><meta name="description" content="PG RS Execution — retail standards, store photo evidence and audit monitoring."><meta name="apple-mobile-web-app-capable" content="yes"><title>PG RS Execution</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png"><link rel="stylesheet" href="/styles.css"><script src="/compression.js" defer></script><script src="/app.js" defer></script></head><body><div id="app"></div><noscript>Enable JavaScript to use PG RS Execution.</noscript></body></html>';
-const SW = `const CACHE='pg-rs-shell-v1';const SHELL=['/','/styles.css','/app.js','/compression.js','/icon-192.png','/icon-512.png'];self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)));self.skipWaiting();});self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==self.location.origin||u.pathname.startsWith('/api/'))return;if(e.request.mode==='navigate'){e.respondWith(fetch(e.request).catch(()=>caches.match('/')));return;}if(SHELL.includes(u.pathname))e.respondWith(fetch(e.request).then(r=>{if(r.ok){const copy=r.clone();caches.open(CACHE).then(c=>c.put(e.request,copy));}return r;}).catch(()=>caches.match(e.request)));});`;
+const HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#10294c"><meta name="description" content="PG RS Execution — retail standards, store photo evidence and audit monitoring."><meta name="apple-mobile-web-app-capable" content="yes"><title>PG RS Execution</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png"><link rel="stylesheet" href="/styles.css"><script src="/app.js" defer></script></head><body><div id="app"></div><noscript>Enable JavaScript to use PG RS Execution.</noscript></body></html>';
+const SW = `const CACHE='pg-rs-shell-v2';const SHELL=['/','/styles.css','/app.js','/icon-192.png','/icon-512.png'];self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)));self.skipWaiting();});self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==self.location.origin||u.pathname.startsWith('/api/'))return;if(e.request.mode==='navigate'){e.respondWith(fetch(e.request).catch(()=>caches.match('/')));return;}if(SHELL.includes(u.pathname))e.respondWith(fetch(e.request).then(r=>{if(r.ok){const copy=r.clone();caches.open(CACHE).then(c=>c.put(e.request,copy));}return r;}).catch(()=>caches.match(e.request)));});`;
 app.get('/',(req,res)=>res.type('html').set('Cache-Control','no-cache').send(HTML));
 app.get('/styles.css',(req,res)=>res.type('css').set('Cache-Control','no-cache').send(CSS));
 app.get('/app.js',(req,res)=>res.type('js').set('Cache-Control','no-cache').send(CLIENT));
