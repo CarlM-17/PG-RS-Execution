@@ -1,0 +1,25 @@
+{
+  "name": "pg-rs-execution",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PG Retail Standard execution and monitoring portal",
+  "main": "index.js",
+  "engines": { "node": ">=22 <27" },
+  "scripts": {
+    "dev": "node --watch index.js",
+    "start": "node index.js",
+    "build": "node index.js --check",
+    "db:init": "node index.js --init-db"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1184.0",
+    "@aws-sdk/s3-request-presigner": "3.1184.0",
+    "bcryptjs": "3.0.3",
+    "browser-image-compression": "2.0.2",
+    "compression": "1.8.2",
+    "csv-parse": "7.0.3",
+    "express": "5.3.0",
+    "pg": "8.23.1",
+    "sharp": "0.35.6"
+  }
+}
