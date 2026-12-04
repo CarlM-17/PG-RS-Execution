@@ -246,10 +246,12 @@ app.get('/api/public/stores', async (req, res) => {
 });
 app.post('/api/auth/register', async (req, res) => {
   await rateLimit('register:' + req.ip, 10);
-  const name = str(req.body.name, 100), email = str(req.body.email, 254).toLowerCase(), role = str(req.body.role, 50);
+  const name = str(req.body.name, 100), role = str(req.body.role, 50);
+  if(typeof req.body.email!=='string') fail(400,'Enter a valid email address.');
+  const email=req.body.email.trim().toLowerCase();
   const password = req.body.password;
   if (!name) fail(400, 'Enter your full name.');
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Enter a valid email address.');
+  if (email.length>254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Enter a valid email address of 254 characters or fewer.');
   if (typeof password !== 'string' || password.length === 0) fail(400, 'Enter a password.');
   if (Buffer.byteLength(password) > 72) fail(400, 'Password must be 72 bytes or fewer.');
   if (typeof req.body.confirmPassword !== 'string' || req.body.confirmPassword.length === 0) fail(400, 'Re-enter your password in Confirm password.');
@@ -264,11 +266,15 @@ app.post('/api/auth/register', async (req, res) => {
     const valid = await q('SELECT id FROM stores WHERE id=ANY($1::uuid[]) AND active', [storeIds], db);
     if (valid.rowCount !== storeIds.length) fail(400, 'A selected store is no longer active.');
     const added = await q("INSERT INTO users(id,email,name,password_hash,role,status) VALUES($1,$2,$3,$4,$5,'pending') ON CONFLICT(email) DO NOTHING RETURNING id", [userId,email,name,passwordHash,role], db);
-    if (!added.rowCount) fail(409, 'An account already exists for this email. Sign in, or ask your Regional Manager to review the existing account in Account approvals → All accounts.');
+    if (!added.rowCount){
+      const existing=await q('SELECT id FROM users WHERE email=$1',[email],db);
+      if(existing.rowCount) fail(409,'An account already exists for '+email+'. Use another email, or ask your Regional Manager to find this address in Account approvals → All accounts.');
+      fail(409,'The account was not saved. Ask your Regional Manager to check the database configuration, then try again.');
+    }
     for (const storeId of storeIds) await q('INSERT INTO user_stores VALUES($1,$2)', [userId,storeId], db);
     await log(db, userId, 'account_requested', userId);
   });
-  res.status(201).json({ message: 'Account request received. Your Regional Manager must approve access before you can sign in.' });
+  res.status(201).json({ email,message: 'Account request received. Your Regional Manager must approve access before you can sign in.' });
 });
 app.post('/api/auth/login', async (req, res) => {
   await rateLimit('login-ip:' + req.ip, 40);
@@ -766,7 +772,7 @@ function frontend(brandAssets) {
     const configured=state.health?.databaseConfigured;
     root.innerHTML='<div class="auth-page"><section class="auth-story"><a class="brand" href="#/login">'+appLogo()+'<span><strong>PG RS Execution</strong><small>RETAIL STANDARDS</small></span></a><div class="auth-copy"><div class="eyebrow">ONE STANDARD. EVERY STORE.</div><h1>Retail standards.<br><em>Executed<br>with clarity.</em></h1><p>From the first instruction to the final review, keep every store working to the same standard.</p><div class="auth-workflow">'+[['01','clipboard','Issue the standard','Clear instructions, memo photos and deadlines.'],['02','store','Capture store execution','One shared submission, with photo evidence.'],['03','check','Review with confidence','A clear record of execution and corrections.']].map(([n,ico,title,copy])=>'<div class="auth-step"><span class="step-number">'+n+'</span><span class="step-icon">'+icon(ico)+'</span><span><strong>'+title+'</strong><small>'+copy+'</small></span></div>').join('')+'</div></div><div class="auth-footer">PG RS EXECUTION · RETAIL OPERATIONS WORKSPACE</div></section><section class="auth-form"><div class="auth-inner"><div class="eyebrow" style="margin-bottom:15px">'+(register?'JOIN YOUR TEAM':'WELCOME BACK')+'</div><h2>'+(register?'Request an account':'Sign in to your workspace')+'</h2><p class="muted">'+(register?'Your Regional Manager will approve your position and store access.':'Monitor standards. Capture execution. Keep stores aligned.')+'</p>'+
       (!configured?'<div class="notice"><strong>Your workspace is ready to connect.</strong><br>Configure the cloud database before creating accounts or signing in.</div><div class="checklist"><span>1. Connect Neon with DATABASE_URL</span><span>2. Set APP_ORIGIN to your website address</span><span>3. Set ADMIN_EMAIL and ADMIN_PASSWORD</span><span>4. Connect your private Cloudflare R2 bucket</span></div><p class="muted" style="font-size:12px">Setup details are included at the beginning of index.js. No sample accounts or records are created.</p>':
-      '<form id="'+(register?'register':'login')+'">'+(register?field('Full name','name','text','','required maxlength="100" autocomplete="name"'):'')+field('Email address','email','email','','required autocomplete="email"')+field('Password','password','password','','required '+(register?'maxlength="72" ':'')+'autocomplete="'+(register?'new-password':'current-password')+'"')+(register?field('Confirm password','confirmPassword','password','','required maxlength="72" autocomplete="new-password" aria-describedby="password-match-hint"')+'<p id="password-match-hint" role="status" aria-live="polite" style="font-size:12px;margin-top:-8px"></p>':'')+(register?select('Requested position','role',['Store Manager','Store Officer','Area Manager','RS Audit'])+'<div id="registration-stores"><div class="field"><label for="store-search">Find your store</label><input id="store-search" placeholder="Search area, store ID or store name"></div><div id="store-picker"></div></div><p class="muted" style="font-size:11px">Store users select one store; Area Managers can select multiple stores.</p>':'')+'<button class="btn btn-yellow" type="submit">'+(register?'Request access':'Sign in')+icon('arrow')+'</button></form><div class="auth-switch">'+(register?'Already approved? <a href="#/login">Sign in</a>':'New to PG RS Execution? <a href="#/register">Request an account</a>')+'</div>')+'</div></section></div>';
+      (!register&&state.registrationReceipt?'<div class="notice info" role="status"><strong>Account request received</strong><br><span>'+esc(state.registrationReceipt)+' is awaiting Regional Manager approval.</span></div>':'')+'<form id="'+(register?'register':'login')+'">'+(register?field('Full name','name','text','','required maxlength="100" autocomplete="name"'):'')+field('Email address','email','email','','required autocomplete="email"')+field('Password','password','password','','required '+(register?'maxlength="72" ':'')+'autocomplete="'+(register?'new-password':'current-password')+'"')+(register?field('Confirm password','confirmPassword','password','','required maxlength="72" autocomplete="new-password" aria-describedby="password-match-hint"')+'<p id="password-match-hint" role="status" aria-live="polite" style="font-size:12px;margin-top:-8px"></p>':'')+(register?select('Requested position','role',['Store Manager','Store Officer','Area Manager','RS Audit'])+'<div id="registration-stores"><div class="field"><label for="store-search">Find your store</label><input id="store-search" placeholder="Search area, store ID or store name"></div><div id="store-picker"></div></div><p class="muted" style="font-size:11px">Store users select one store; Area Managers can select multiple stores.</p>':'')+'<button class="btn btn-yellow" type="submit">'+(register?'Request access':'Sign in')+icon('arrow')+'</button></form><div class="auth-switch">'+(register?'Already approved? <a href="#/login">Sign in</a>':'New to PG RS Execution? <a href="#/register">Request an account</a>')+'</div>')+'</div></section></div>';
     if(register&&configured) mountStorePicker(document.getElementById('store-picker'),[],'single').catch(e=>{if(e.name!=='AbortError'&&document.getElementById('register'))errorIn(document.getElementById('register'),e);});
   }
   async function fetchStores(search='') {let all=[],p=1;while(true){const rows=await api('/public/stores?search='+encodeURIComponent(search)+'&page='+p);all.push(...rows);if(rows.length<100)break;p++;}return all;}
@@ -991,10 +997,11 @@ function frontend(brandAssets) {
   }
   document.addEventListener('submit',async event=>{
     const form=event.target;if(!form.id)return;event.preventDefault();const submit=form.querySelector('[type="submit"]');if(submit?.disabled)return;if(submit)submit.disabled=true;
+    form.querySelector('.formerror')?.remove();
     try{
       const data=Object.fromEntries(new FormData(form));const storeIds=[...form.querySelectorAll('[name="storeIds"]:checked')].map(x=>x.value);
       if(form.id==='login'){await api('/auth/login',{method:'POST',body:data});await loadMe();if(location.hash==='#/dashboard')await render();else location.hash='#/dashboard';}
-      else if(form.id==='register'){await api('/auth/register',{method:'POST',body:{...data,storeIds}});location.hash='#/login';toast('Account requested. Please wait for admin approval.');}
+      else if(form.id==='register'){const receipt=await api('/auth/register',{method:'POST',body:{...data,storeIds}});state.registrationReceipt=receipt.email;location.hash='#/login';toast('Account requested for '+receipt.email+'. Please wait for admin approval.');}
       else if(form.id==='store-form'){await api('/admin/stores'+(form.dataset.id?'/'+form.dataset.id:''),{method:form.dataset.id?'PATCH':'POST',body:{...data,active:form.elements.active?.checked??true}});closeModal();toast('Store saved.');await render();}
       else if(form.id==='user-form'){await api('/admin/users/'+form.dataset.id,{method:'PATCH',body:{...data,storeIds}});closeModal();toast('Account access updated.');await render();}
       else if(form.id==='audit-form'){const result=await api('/audits',{method:'POST',body:{...data,storeIds,allStores:form.elements.allStores.checked,deadline:toUTC(data.deadline)}});closeModal();location.hash='#/audits/'+result.id;toast('Retail standard created. You can now attach memo pictures.');}
@@ -1050,6 +1057,7 @@ function frontend(brandAssets) {
     if(hint){hint.textContent=confirmation.value?(mismatch?'Passwords do not match.':'Passwords match.'):'Confirm your password by entering it again.';hint.style.color=mismatch?'#a52f48':'#167b59';}
   }
   document.addEventListener('input',event=>{
+    if(event.target.closest('#register'))document.querySelector('#register .formerror')?.remove();
     if(['password','confirmPassword'].includes(event.target.name)&&event.target.closest('#register'))checkPasswordConfirmation(event.target.form);
     if(event.target.id==='directory-search'){
       clearTimeout(searchTimer);navigationController?.abort();state.storeSearch=event.target.value;state.page=1;
