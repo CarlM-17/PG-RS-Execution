@@ -99,6 +99,18 @@ CREATE TABLE IF NOT EXISTS rate_limits (key text PRIMARY KEY, attempts integer N
 CREATE TABLE IF NOT EXISTS audits (
  id uuid PRIMARY KEY, title text NOT NULL, instructions text NOT NULL, deadline timestamptz NOT NULL,
  created_by uuid NOT NULL REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE audits
+ ADD COLUMN IF NOT EXISTS version integer NOT NULL DEFAULT 1,
+ ADD COLUMN IF NOT EXISTS updated_at timestamptz,
+ ADD COLUMN IF NOT EXISTS updated_by uuid REFERENCES users(id),
+ ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
+ ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES users(id),
+ ADD COLUMN IF NOT EXISTS creation_key uuid,
+ ADD COLUMN IF NOT EXISTS creation_payload text,
+ ADD COLUMN IF NOT EXISTS content_hash text;
+CREATE UNIQUE INDEX IF NOT EXISTS audits_creation_key ON audits(creation_key) WHERE creation_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS audits_live_content ON audits(content_hash) WHERE deleted_at IS NULL AND content_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS audits_live_deadline ON audits(deadline) WHERE deleted_at IS NULL;
 CREATE TABLE IF NOT EXISTS assignments (
  id uuid PRIMARY KEY, audit_id uuid NOT NULL REFERENCES audits(id), store_id uuid NOT NULL REFERENCES stores(id),
  status text NOT NULL DEFAULT 'not_submitted' CHECK(status IN ('not_submitted','pending_review','needs_correction','verified')),
@@ -128,12 +140,12 @@ CREATE INDEX IF NOT EXISTS activity_created ON activity(created_at DESC);
 `;
 // Persist the schema version so each new Vercel instance only checks readiness,
 // instead of rerunning every CREATE TABLE/INDEX and taking the migration lock.
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 let initPromise;
 async function schemaReady(db = pool) {
   try {
     const result = await q('SELECT version FROM pg_rs_schema WHERE singleton=true', [], db);
-    return result.rows[0]?.version === SCHEMA_VERSION;
+    return result.rows[0]?.version >= SCHEMA_VERSION;
   } catch (e) { if (e.code === '42P01') return false; throw e; }
 }
 async function initDB() {
@@ -170,8 +182,16 @@ function isStore(u) { return ['Store Manager', 'Store Officer'].includes(u.role)
 function requireAdmin(req) { if (!isAdmin(req.user)) fail(403, 'Admin access is required.'); }
 function requireAudit(req) { if (!isAudit(req.user)) fail(403, 'RS Audit access is required.'); }
 function requireReviewer(req) { if (req.user.role !== 'RS Audit') fail(403, 'Only RS Audit can review, verify or reopen execution submissions.'); }
+function requireAuditEditor(req) { if (req.user.role !== 'RS Audit') fail(403, 'Only RS Audit can edit, delete or restore retail standards.'); }
 async function accessAssignment(user, assignmentId, db = pool, lock = false) {
-  const r = await q(`SELECT a.*,r.deadline,r.title,s.name AS store_name,s.code AS store_code,s.area,s.active
+  if(lock){
+    const parent=(await q('SELECT audit_id FROM assignments WHERE id=$1',[id(assignmentId)],db)).rows[0];
+    if(!parent)fail(404,'Store assignment not found.');
+    // Concurrent stores may write evidence together; an RS edit/delete waits
+    // until their shared parent locks finish. Always lock parent before child.
+    await accessAudit(user,parent.audit_id,db,'share');
+  }
+  const r = await q(`SELECT a.*,r.deadline,r.title,r.deleted_at AS rs_deleted_at,s.name AS store_name,s.code AS store_code,s.area,s.active
     FROM assignments a JOIN audits r ON r.id=a.audit_id JOIN stores s ON s.id=a.store_id WHERE a.id=$1 ${lock ? 'FOR UPDATE OF a' : ''}`, [id(assignmentId)], db);
   if (!r.rowCount) fail(404, 'Store assignment not found.');
   const a = r.rows[0];
@@ -179,9 +199,10 @@ async function accessAssignment(user, assignmentId, db = pool, lock = false) {
     const allowed = await q('SELECT 1 FROM user_stores WHERE user_id=$1 AND store_id=$2', [user.id, a.store_id], db);
     if (!allowed.rowCount) fail(403, 'This store is outside your assignment.');
   }
+  if(a.rs_deleted_at)fail(410,'This retail standard has been deleted by RS Audit.');
   return a;
 }
-function editable(a) { return a.active && a.status !== 'verified' && new Date(a.correction_deadline || a.deadline).getTime() > Date.now(); }
+function editable(a) { return !a.rs_deleted_at && a.active && a.status !== 'verified' && new Date(a.correction_deadline || a.deadline).getTime() > Date.now(); }
 function executionPhotosChanged(current,previous){
   if(!previous)return true;
   const signature=photos=>photos.map(p=>p.id).sort().join(',');
@@ -198,14 +219,32 @@ async function markExecutionPhotosChanged(assignmentId,db){
         FROM jsonb_array_elements((SELECT r.photos FROM revisions r WHERE r.assignment_id=a.id ORDER BY r.version DESC LIMIT 1)) v)
       THEN 'pending_review' ELSE a.status END,version=version+1 WHERE a.id=$1`,[assignmentId],db);
 }
-async function accessAudit(user, auditId, db = pool) {
-  const r = await q('SELECT * FROM audits WHERE id=$1', [id(auditId)], db);
+async function accessAudit(user, auditId, db = pool, lock = false) {
+  const r = await q('SELECT * FROM audits WHERE id=$1'+(lock==='share'?' FOR SHARE':lock?' FOR UPDATE':''), [id(auditId)], db);
   if (!r.rowCount) fail(404, 'RS instruction not found.');
   if (!isAudit(user)) {
     const a = await q('SELECT 1 FROM assignments a JOIN user_stores us ON us.store_id=a.store_id WHERE a.audit_id=$1 AND us.user_id=$2', [auditId, user.id], db);
     if (!a.rowCount) fail(403, 'This RS is outside your assignment.');
   }
+  if(r.rows[0].deleted_at)fail(410,'This retail standard has been deleted by RS Audit.');
   return r.rows[0];
+}
+function auditContentHash(audit,storeIds){
+  const normalized=value=>value.trim().replace(/\s+/g,' ');
+  return hash(JSON.stringify({title:normalized(audit.title).toLowerCase(),instructions:normalized(audit.instructions),deadline:new Date(audit.deadline).toISOString(),stores:[...storeIds].sort()}));
+}
+async function auditStoreIds(auditId,db){return (await q('SELECT store_id FROM assignments WHERE audit_id=$1 ORDER BY store_id',[auditId],db)).rows.map(row=>row.store_id);}
+async function rejectDuplicateAudit(audit,stores,db,excludeId=null){
+  const contentHash=auditContentHash(audit,stores);
+  // Legacy records may not yet have a content hash. Compare those without
+  // altering or deleting any existing RS, including pre-update duplicates.
+  const candidates=await q(`SELECT r.id,r.title,r.instructions,r.deadline,
+    ARRAY(SELECT a.store_id::text FROM assignments a WHERE a.audit_id=r.id ORDER BY a.store_id::text) AS stores
+    FROM audits r WHERE r.deleted_at IS NULL AND ($1::uuid IS NULL OR r.id<>$1)
+      AND r.deadline=$2 AND (r.content_hash=$3 OR r.content_hash IS NULL)`,[excludeId,audit.deadline,contentHash],db);
+  const duplicate=candidates.rows.find(row=>auditContentHash(row,row.stores)===contentHash);
+  if(duplicate){const e=new Error('A retail standard with the same title, instructions, deadline and assigned stores already exists. Open the existing RS instead.');e.status=409;e.existingAuditId=duplicate.id;throw e;}
+  return contentHash;
 }
 function parseStores(csv) {
   if (typeof csv !== 'string' || Buffer.byteLength(csv) > 1024 * 1024) fail(400, 'Use a CSV file smaller than 1 MB.');
@@ -412,34 +451,96 @@ app.get('/api/dashboard', async (req,res) => {
   const r = await q(`SELECT count(*)::int AS total,count(*) FILTER(WHERE a.status='verified')::int AS verified,
     count(*) FILTER(WHERE a.status='pending_review')::int AS pending,
     count(*) FILTER(WHERE a.status<>'verified' AND COALESCE(a.correction_deadline,r.deadline)<now())::int AS overdue
-    FROM assignments a JOIN audits r ON r.id=a.audit_id WHERE ${scope}`,params);
+    FROM assignments a JOIN audits r ON r.id=a.audit_id WHERE ${scope} AND r.deleted_at IS NULL`,params);
   res.json(r.rows[0]);
 });
 app.get('/api/audits', async (req,res) => {
+  const deleted=req.query.deleted==='1';
+  if(deleted)requireAuditEditor(req);
   const scoped = !isAudit(req.user), params = scoped ? [req.user.id,(page(req)-1)*12] : [(page(req)-1)*12];
   const r = await q(`SELECT r.*,u.name AS creator,count(a.id)::int AS store_count,
     count(a.id) FILTER(WHERE a.status='verified')::int AS verified_count,
     count(a.id) FILTER(WHERE a.status='pending_review')::int AS pending_count,
     count(*) OVER()::int AS total FROM audits r JOIN users u ON u.id=r.created_by
     JOIN assignments a ON a.audit_id=r.id ${scoped ? 'JOIN user_stores us ON us.store_id=a.store_id AND us.user_id=$1' : ''}
-    GROUP BY r.id,u.name ORDER BY r.created_at DESC LIMIT 12 OFFSET $${params.length}`,params);
+    WHERE r.deleted_at ${deleted?'IS NOT NULL':'IS NULL'} GROUP BY r.id,u.name ORDER BY r.created_at DESC LIMIT 12 OFFSET $${params.length}`,params);
   res.json({items:r.rows,page:page(req),total:r.rows[0]?.total||0});
 });
 app.post('/api/audits', async (req,res) => {
   requireAudit(req);
-  const title = str(req.body.title,150), instructions = str(req.body.instructions,12000), deadline = new Date(req.body.deadline);
-  if (!title || !instructions || !Number.isFinite(deadline.getTime()) || deadline<=new Date()) fail(400,'Provide a title, instructions and a future deadline.');
-  const auditId = uuid();
-  await transaction(async db => {
-    let stores;
-    if (req.body.allStores===true) stores = (await q('SELECT id FROM stores WHERE active',[],db)).rows;
-    else stores = (await q('SELECT id FROM stores WHERE active AND id=ANY($1::uuid[])',[Array.isArray(req.body.storeIds)?req.body.storeIds.map(id):[]],db)).rows;
-    if (!stores.length) fail(400,'Assign at least one active store.');
-    await q('INSERT INTO audits(id,title,instructions,deadline,created_by) VALUES($1,$2,$3,$4,$5)',[auditId,title,instructions,deadline,req.user.id],db);
-    await q(`INSERT INTO assignments(id,audit_id,store_id) SELECT (v->>'id')::uuid,$1,(v->>'store')::uuid FROM jsonb_array_elements($2::jsonb) v`,[auditId,JSON.stringify(stores.map(s=>({id:uuid(),store:s.id})))],db);
+  const title=str(req.body.title,150),instructions=str(req.body.instructions,12000),deadline=new Date(req.body.deadline);
+  if(!title||!instructions||!Number.isFinite(deadline.getTime()))fail(400,'Provide a title, instructions and a valid deadline.');
+  const allStores=req.body.allStores===true;
+  const targetIds=allStores?[]:[...new Set(Array.isArray(req.body.storeIds)?req.body.storeIds.map(id):[])].sort();
+  const requestId=req.body.requestId?id(req.body.requestId):uuid();
+  const payloadHash=hash(JSON.stringify({title,instructions,deadline:deadline.toISOString(),allStores,stores:targetIds}));
+  const result=await transaction(async db=>{
+    await q('SELECT pg_advisory_xact_lock(731285915)',[],db);
+    const existing=(await q('SELECT id,created_by,creation_payload,deleted_at FROM audits WHERE creation_key=$1',[requestId],db)).rows[0];
+    if(existing){
+      if(existing.created_by!==req.user.id||existing.creation_payload!==payloadHash)fail(409,'This creation request has already been used. Close the form and start a new retail standard.');
+      if(existing.deleted_at)fail(409,'This RS was already created and then deleted. Restore it from Deleted RS, or start a new creation request.');
+      return{id:existing.id,replayed:true};
+    }
+    if(deadline<=new Date())fail(400,'Choose a future deadline for the new retail standard.');
+    const stores=(await q(allStores?'SELECT id FROM stores WHERE active':'SELECT id FROM stores WHERE active AND id=ANY($1::uuid[])',allStores?[]:[targetIds],db)).rows;
+    if(!stores.length)fail(400,'Assign at least one active store.');
+    if(!allStores&&stores.length!==targetIds.length)fail(400,'A selected store is inactive or no longer available.');
+    const contentHash=await rejectDuplicateAudit({title,instructions,deadline},stores.map(store=>store.id),db);
+    const auditId=uuid();
+    await q('INSERT INTO audits(id,title,instructions,deadline,created_by,creation_key,creation_payload,content_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[auditId,title,instructions,deadline,req.user.id,requestId,payloadHash,contentHash],db);
+    await q(`INSERT INTO assignments(id,audit_id,store_id) SELECT (v->>'id')::uuid,$1,(v->>'store')::uuid FROM jsonb_array_elements($2::jsonb) v`,[auditId,JSON.stringify(stores.map(store=>({id:uuid(),store:store.id})))],db);
     await log(db,req.user.id,'rs_created',auditId,{title,stores:stores.length,deadline});
+    return{id:auditId,replayed:false};
   });
-  res.status(201).json({id:auditId});
+  res.status(result.replayed?200:201).json(result);
+});
+app.patch('/api/audits/:id',async(req,res)=>{
+  requireAuditEditor(req);
+  const title=str(req.body.title,150),instructions=str(req.body.instructions,12000),deadline=new Date(req.body.deadline);
+  if(!title||!instructions||!Number.isFinite(deadline.getTime()))fail(400,'Provide a title, instructions and a valid deadline.');
+  const removeMemoIds=[...new Set(Array.isArray(req.body.removeMemoIds)?req.body.removeMemoIds.map(id):[])];
+  const result=await transaction(async db=>{
+    await q('SELECT pg_advisory_xact_lock(731285915)',[],db);
+    const audit=await accessAudit(req.user,req.params.id,db,true);
+    if(Number(req.body.version)!==audit.version)fail(409,'This RS changed while you were editing. Refresh and review the latest version before saving.');
+    if(deadline.getTime()!==new Date(audit.deadline).getTime()&&deadline<=new Date())fail(400,'A changed deadline must be in the future.');
+    const storeIds=await auditStoreIds(audit.id,db);
+    const contentHash=auditContentHash({title,instructions,deadline},storeIds)===auditContentHash(audit,storeIds)?audit.content_hash:
+      await rejectDuplicateAudit({title,instructions,deadline},storeIds,db,audit.id);
+    if(removeMemoIds.length){
+      const memos=await q("SELECT id FROM photos WHERE audit_id=$1 AND kind='memo' AND state='ready' AND NOT removed AND id=ANY($2::uuid[])",[audit.id,removeMemoIds],db);
+      if(memos.rowCount!==removeMemoIds.length)fail(409,'A selected memo is no longer available. Refresh the RS before editing its attachments.');
+      await q('UPDATE photos SET removed=true WHERE id=ANY($1::uuid[])',[removeMemoIds],db);
+    }
+    await q('UPDATE audits SET title=$1,instructions=$2,deadline=$3,updated_at=now(),updated_by=$4,version=version+1,content_hash=$5 WHERE id=$6',[title,instructions,deadline,req.user.id,contentHash,audit.id],db);
+    await log(db,req.user.id,'rs_updated',audit.id,{before:{title:audit.title,instructions:audit.instructions,deadline:audit.deadline,version:audit.version},after:{title,instructions,deadline,version:audit.version+1},removedMemoIds:removeMemoIds});
+    return{id:audit.id,version:audit.version+1};
+  });res.json(result);
+});
+app.delete('/api/audits/:id',async(req,res)=>{
+  requireAuditEditor(req);
+  await transaction(async db=>{
+    await q('SELECT pg_advisory_xact_lock(731285915)',[],db);
+    const audit=(await q('SELECT * FROM audits WHERE id=$1 FOR UPDATE',[id(req.params.id)],db)).rows[0];
+    if(!audit)fail(404,'Retail standard not found.');
+    if(audit.deleted_at)return;
+    if(Number(req.body.version)!==audit.version)fail(409,'This RS changed. Refresh it before deleting.');
+    await q('UPDATE audits SET deleted_at=now(),deleted_by=$1,version=version+1 WHERE id=$2',[req.user.id,audit.id],db);
+    await log(db,req.user.id,'rs_deleted',audit.id,{title:audit.title,version:audit.version});
+  });res.json({ok:true});
+});
+app.post('/api/audits/:id/restore',async(req,res)=>{
+  requireAuditEditor(req);
+  const result=await transaction(async db=>{
+    await q('SELECT pg_advisory_xact_lock(731285915)',[],db);
+    const audit=(await q('SELECT * FROM audits WHERE id=$1 FOR UPDATE',[id(req.params.id)],db)).rows[0];
+    if(!audit)fail(404,'Retail standard not found.');
+    if(!audit.deleted_at)return{id:audit.id};
+    const contentHash=await rejectDuplicateAudit(audit,await auditStoreIds(audit.id,db),db,audit.id);
+    await q('UPDATE audits SET deleted_at=NULL,deleted_by=NULL,updated_at=now(),updated_by=$1,version=version+1,content_hash=$2 WHERE id=$3',[req.user.id,contentHash,audit.id],db);
+    await log(db,req.user.id,'rs_restored',audit.id,{title:audit.title});return{id:audit.id};
+  });res.json(result);
 });
 app.get('/api/audits/:id', async (req,res) => {
   const audit = await accessAudit(req.user,req.params.id);
@@ -452,13 +553,19 @@ app.get('/api/audits/:id', async (req,res) => {
   res.json({audit,assignments,photos,page:page(req),total:assignments[0]?.total||0});
 });
 app.post('/api/audits/:id/assign', async (req,res) => {
-  requireAudit(req); await accessAudit(req.user,req.params.id);
+  requireAudit(req);
   const storeIds = Array.isArray(req.body.storeIds)?[...new Set(req.body.storeIds.map(id))]:[];
   if (!storeIds.length) fail(400,'Select at least one store.');
   await transaction(async db => {
+    await q('SELECT pg_advisory_xact_lock(731285915)',[],db);
+    const audit=await accessAudit(req.user,req.params.id,db,true);
     const stores = await q('SELECT id FROM stores WHERE active AND id=ANY($1::uuid[])',[storeIds],db);
     if (stores.rowCount!==storeIds.length) fail(400,'Select active stores.');
+    const previousStores=await auditStoreIds(audit.id,db),combined=[...new Set([...previousStores,...storeIds])];
+    const contentHash=auditContentHash(audit,combined)===auditContentHash(audit,previousStores)?audit.content_hash:
+      await rejectDuplicateAudit(audit,combined,db,audit.id);
     for(const s of stores.rows) await q('INSERT INTO assignments(id,audit_id,store_id) VALUES($1,$2,$3) ON CONFLICT(audit_id,store_id) DO NOTHING',[uuid(),req.params.id,s.id],db);
+    await q('UPDATE audits SET content_hash=$1,version=version+1,updated_at=now(),updated_by=$2 WHERE id=$3',[contentHash,req.user.id,audit.id],db);
     await log(db,req.user.id,'rs_stores_assigned',req.params.id,{storeIds});
   });
   res.json({ok:true});
@@ -526,10 +633,9 @@ app.post('/api/assignments/:id/reopen', async (req,res) => {
   }); res.json({ok:true});
 });
 app.post('/api/assignments/:id/comments', async (req,res) => {
-  const a = await accessAssignment(req.user,req.params.id);
   if(req.user.role==='Area Manager') fail(403,'Area Managers have viewing access only.');
   const body = str(req.body.body,3000); if(!body) fail(400,'Enter a comment.');
-  await q('INSERT INTO comments(id,assignment_id,user_id,body) VALUES($1,$2,$3,$4)',[uuid(),a.id,req.user.id,body]);
+  await transaction(async db=>{const a=await accessAssignment(req.user,req.params.id,db,true);await q('INSERT INTO comments(id,assignment_id,user_id,body) VALUES($1,$2,$3,$4)',[uuid(),a.id,req.user.id,body],db);});
   res.status(201).json({ok:true});
 });
 
@@ -560,6 +666,9 @@ app.post('/api/photos/presign', async (req,res) => {
 app.post('/api/photos/:id/complete', async (req,res) => {
   if(!s3) fail(503,'Photo storage is not configured.');
   await transaction(async db => {
+    const parent=(await q('SELECT audit_id,kind FROM photos WHERE id=$1',[id(req.params.id)],db)).rows[0];
+    if(!parent)fail(404,'Upload not found.');
+    await accessAudit(req.user,parent.audit_id,db,parent.kind==='memo'?true:'share');
     const p = (await q('SELECT * FROM photos WHERE id=$1 FOR UPDATE',[id(req.params.id)],db)).rows[0];
     if(!p||p.user_id!==req.user.id) fail(404,'Upload not found.');
     if(p.kind==='memo') requireAudit(req);
@@ -585,13 +694,14 @@ app.post('/api/photos/:id/complete', async (req,res) => {
     await s3.send(new PutObjectCommand({Bucket:config.bucket,Key:p.object_key,Body:output,ContentType:'image/webp',CacheControl:'private, max-age=300'}));
     await q("UPDATE photos SET state='ready',bytes=$1,content_type='image/webp' WHERE id=$2",[output.length,p.id],db);
     if(p.assignment_id) await markExecutionPhotosChanged(p.assignment_id,db);
+    else await q('UPDATE audits SET version=version+1,updated_at=now(),updated_by=$1 WHERE id=$2',[req.user.id,p.audit_id],db);
     await log(db,req.user.id,'photo_added',p.id,{kind:p.kind,assignment:p.assignment_id});
   });
   res.json({ok:true});
 });
 async function photoViewURLs(user, photoIds) {
   if(!s3) fail(503,'Photo storage is not configured.');
-  const photos = (await q(`SELECT p.id,p.object_key FROM photos p WHERE p.id=ANY($1::uuid[]) AND p.state='ready'
+  const photos = (await q(`SELECT p.id,p.object_key FROM photos p JOIN audits r ON r.id=p.audit_id WHERE r.deleted_at IS NULL AND p.id=ANY($1::uuid[]) AND p.state='ready'
     AND ($2::boolean OR EXISTS(SELECT 1 FROM assignments a JOIN user_stores us ON us.store_id=a.store_id
       WHERE us.user_id=$3 AND a.audit_id=p.audit_id AND (p.assignment_id IS NULL OR a.id=p.assignment_id)))`,[photoIds,isAudit(user),user.id])).rows;
   if(photos.length!==photoIds.length) fail(403,'One or more photos are unavailable or outside your assigned stores.');
@@ -609,6 +719,9 @@ app.get('/api/photos/:id/view', async (req,res) => {
 });
 app.delete('/api/photos/:id', async (req,res) => {
   await transaction(async db => {
+    const parent=(await q('SELECT audit_id FROM photos WHERE id=$1',[id(req.params.id)],db)).rows[0];
+    if(!parent)fail(404,'Photo not found.');
+    await accessAudit(req.user,parent.audit_id,db,'share');
     const p = (await q("SELECT * FROM photos WHERE id=$1 AND state='ready' FOR UPDATE",[id(req.params.id)],db)).rows[0];
     if(!p) fail(404,'Photo not found.');
     if(p.kind==='memo') fail(409,'Published memo attachments are preserved. Create a new RS for revised instructions.');
@@ -668,6 +781,7 @@ body{background:var(--bg)}h1{font-size:29px;font-weight:740;letter-spacing:-1px;
 @media(max-width:760px){h1{font-size:25px}.topbar{height:70px;padding:0 16px;gap:8px}.mobile-menu{padding:6px;width:30px;flex-shrink:0}.mobile-menu svg{width:21px;height:21px}.mobile-brand{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:720;letter-spacing:-.25px;margin-right:auto}.top-right{gap:0;flex-shrink:0}.top-right #install{display:none!important}.live-clock{min-width:0;gap:3px}.live-clock>span{font-size:8px;letter-spacing:-.1px}.live-clock>strong{font-size:11px;font-weight:700;letter-spacing:0}.header-icon{width:28px;height:28px;border-radius:8px}.main{padding:25px 16px 44px}.pagehead{gap:14px;margin-bottom:22px}.pagehead h1{font-size:25px;line-height:1.25}.pagehead p{font-size:11px;margin-top:9px;line-height:1.7}.pagehead .btn{font-size:10px;min-height:40px;padding:9px 11px}.overview-brief{padding:21px 18px;gap:15px;margin-bottom:16px;align-items:center;border-radius:12px}.brief-kicker{font-size:8px;letter-spacing:1.2px;margin-bottom:10px}.brief-content h2{font-size:18px;line-height:1.4;letter-spacing:-.45px;margin-bottom:9px}.brief-content p{font-size:10px;line-height:1.8}.brief-scope{font-size:9px;margin-top:12px;line-height:1.5;align-items:flex-start}.brief-scope svg{width:12px;height:12px;flex-shrink:0;margin-top:1px}.completion-visual{padding:0;border:0;gap:0}.completion-ring{width:79px;height:79px}.ring-center strong{font-size:19px}.ring-center small{font-size:6px;letter-spacing:.7px}.stats{gap:11px;margin-bottom:26px}.stat{padding:17px 16px;border-radius:11px}.stat strong{font-size:27px}.stat small{font-size:10px;margin-bottom:12px}.stat .caption{font-size:8px;margin-top:7px;line-height:1.6}.grid{gap:15px}.panel{padding:18px;border-radius:12px}.panelhead{gap:12px}.panelhead h2{font-size:16px}.panelhead p{font-size:10px;line-height:1.6}.panelhead .btn{font-size:10px;padding:8px 10px;white-space:nowrap}.task-top{padding:18px 18px 14px}.task-body{padding:0 18px 18px}.task h3{font-size:16px}.task p{font-size:11px}.task .desc{min-height:0}.task .taskfoot{padding:13px 18px}.task-deadline span{font-size:10px}.task-progress-label{font-size:10px}.photos{gap:10px}.photo img{height:145px}.photo div{padding:8px}.photo button{font-size:9px}.modal{padding:22px;border-radius:14px}.modalhead h2{font-size:19px}.auth-page{display:block}.auth-story{padding:25px 24px;min-height:0}.auth-story .brand-icon{height:42px;width:42px;border-radius:11px}.auth-story .brand strong{font-size:15px}.auth-story .brand small{font-size:8px;letter-spacing:1.3px}.auth-copy{padding:33px 0 10px}.auth-copy .eyebrow{font-size:8px;margin-bottom:14px;letter-spacing:1.6px}.auth-copy h1{font-size:32px;max-width:340px;line-height:1.15;letter-spacing:-1px;margin-bottom:0}.auth-copy>p{font-size:11px;line-height:1.8;margin-top:17px;max-width:330px;margin-bottom:0}.auth-workflow{display:none}.auth-form{padding:32px 24px 40px}.auth-inner{max-width:420px}.auth-inner h2{font-size:25px}.auth-inner>.muted{font-size:11px;margin-bottom:25px}.auth-inner .field input{font-size:13px}.auth-inner .field label{font-size:11px}.auth-inner .btn{font-size:12px}.sidebar{padding:28px 19px}.sidebar .brand-icon{width:42px;height:42px}.sidebar .brand strong{font-size:14px}.sidebar .brand small{font-size:9px}.sidebar .nav a{font-size:12px}.notice{font-size:11px}.pager{gap:9px;flex-wrap:wrap}.toolbar .search{min-width:0;width:100%}}
 @media(max-width:360px){.topbar{padding:0 12px;gap:6px}.mobile-brand{font-size:11px;gap:6px}.header-icon{width:25px;height:25px}.live-clock>span{font-size:7px}.live-clock>strong{font-size:10px}.completion-ring{width:68px;height:68px}.brief-content h2{font-size:17px}.overview-brief{padding:18px 15px;gap:10px}.brief-content p{font-size:9px}.ring-center strong{font-size:17px}}
 .task p{font-size:12px}.task-deadline span{font-size:11px}.task-deadline strong{font-size:9px}.task .taskfoot,.taskfoot a{font-size:11px}.stat .caption{font-size:10px}.stat small{font-size:12px}.badge{font-size:10px}td,td strong{font-size:12px}.comment small{font-size:10px}.nav a{font-size:13px}
+.memo-edit-photos .photo img{height:110px}.memo-edit-photos .photo div{min-height:32px;padding:8px 10px}.field .memo-removal{display:flex;align-items:center;gap:8px;padding:10px;margin:0;font-size:11px;font-weight:500}.field .memo-removal input[type=checkbox]{width:17px;min-height:17px;height:17px;margin:0;padding:0;flex:none;accent-color:var(--navy)}
 @media(max-width:760px){.pagehead p,.brief-content p,.panelhead p{font-size:12px}.brief-scope{font-size:10px}.stat small{font-size:11px}.stat .caption{font-size:10px}.task p{font-size:12px}.task-deadline span{font-size:11px}.task .taskfoot,.taskfoot a{font-size:11px}.live-clock>span{font-size:9px}.live-clock>strong{font-size:12px}.field input,.field select,.field textarea,input.search,.auth-inner .field input{font-size:16px!important}.field label,.auth-inner .field label{font-size:12px}.btn-small{min-height:40px}.sidebar .nav a{font-size:13px}.auth-copy>p,.auth-inner>.muted,.auth-switch{font-size:12px}}
 @media(max-width:360px){.live-clock>span{font-size:8px}.live-clock>strong{font-size:11px}.brief-content p{font-size:11px}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
@@ -727,11 +841,11 @@ function frontend(brandAssets) {
     const body = await r.json().catch(()=>({error:'The server returned an unreadable response.'}));
     if(signal?.aborted)throw new DOMException('Navigation cancelled.','AbortError');
     if(Number.isFinite(body.serverTime)){clockOffset=body.serverTime-Date.now();clockSyncedAt=Date.now();tickLiveClock();}
-    if(!r.ok) { if(r.status===401 && state.user && !path.startsWith('/auth/')) {state.user=null;location.hash='#/login';} throw new Error(body.error||'Request failed.'); }
+    if(!r.ok) { if(r.status===401 && state.user && !path.startsWith('/auth/')) {state.user=null;location.hash='#/login';} const error=new Error(body.error||'Request failed.');error.existingAuditId=body.existingAuditId;throw error; }
     return body;
   }
   function toast(text) { document.querySelector('.toast')?.remove(); const el=document.createElement('div');el.className='toast';el.setAttribute('role','status');el.textContent=text;document.body.append(el);setTimeout(()=>el.remove(),6000); }
-  function errorIn(form,e) { let box=form.querySelector('.formerror');if(!box){box=document.createElement('div');box.className='formerror';box.setAttribute('role','alert');form.prepend(box);}box.textContent=e.message;box.scrollIntoView({block:'nearest'}); }
+  function errorIn(form,e) { let box=form.querySelector('.formerror');if(!box){box=document.createElement('div');box.className='formerror';box.setAttribute('role','alert');form.prepend(box);}box.textContent=e.message;if(e.existingAuditId){const link=document.createElement('a');link.className='btn btn-small';link.style.marginTop='10px';link.href='#/audits/'+encodeURIComponent(e.existingAuditId);link.textContent='Open existing RS';box.append(document.createElement('br'),link);}box.scrollIntoView({block:'nearest'}); }
   function modal(title,content,wide=false) { closeModal(); const el=document.createElement('div');el.className='modal-backdrop';el.innerHTML='<section class="modal '+(wide?'wide':'')+'" role="dialog" aria-modal="true" aria-label="'+esc(title)+'"><div class="modalhead"><h2>'+esc(title)+'</h2><button class="close" data-action="close" aria-label="Close dialog">×</button></div>'+content+'</section>';document.body.append(el);el._previousFocus=document.activeElement;el.querySelector('input,textarea,select,button')?.focus(); }
   function closeModal() { const m=document.querySelector('.modal-backdrop');if(m){m._previousFocus?.focus();m.remove();} }
   function field(label,name,type='text',value='',extra='') { return '<div class="field"><label for="'+name+'">'+label+'</label><input id="'+name+'" name="'+name+'" type="'+type+'" value="'+esc(value)+'" '+extra+'></div>'; }
@@ -800,11 +914,16 @@ function frontend(brandAssets) {
     if(!items.length)return '<div class="panel">'+empty('Your standards start here',auditor()?'Create your first retail standard and assign it to stores.':'Retail standards assigned to your store will appear here.',auditor()?button('Create retail standard','new-audit','btn-primary','plus'):'')+'</div>';
     return '<div class="grid">'+items.map(t=>{
       const pct=Math.round(t.verified_count/Math.max(1,t.store_count)*100),complete=t.verified_count===t.store_count,past=new Date(t.deadline)<new Date();
-      const status=complete?'verified':past?'overdue':'pending_review';
-      return '<article class="task"><div class="task-top"><span class="task-symbol">'+icon('clipboard')+'</span>'+badge(status,complete?'Completed':past?'Past original deadline':'In progress')+'</div><div class="task-body"><h3>'+esc(t.title)+'</h3><p class="desc">'+esc(t.instructions)+'</p><div class="task-deadline">'+icon('clock')+'<span><strong>EXECUTION DEADLINE</strong>'+esc(date(t.deadline))+'</span></div><div class="task-progress-wrap"><div class="task-progress-label"><span>'+t.verified_count+' of '+t.store_count+' stores verified</span><strong>'+pct+'%</strong></div><div class="progress" role="progressbar" aria-label="Verified store executions" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100"><span style="width:'+pct+'%;'+(complete?'background:#2e8b63':'')+'"></span></div></div></div><div class="taskfoot"><span class="muted">'+esc(t.pending_count?t.pending_count+' awaiting review':t.creator)+'</span><a href="#/audits/'+t.id+'">View standard '+icon('arrow')+'</a></div></article>';
+      const deleted=!!t.deleted_at,status=deleted?'deleted':complete?'verified':past?'overdue':'pending_review';
+      return '<article class="task"><div class="task-top"><span class="task-symbol">'+icon('clipboard')+'</span>'+badge(status,deleted?'Deleted':complete?'Completed':past?'Past original deadline':'In progress')+'</div><div class="task-body"><h3>'+esc(t.title)+'</h3><p class="desc">'+esc(t.instructions)+'</p><div class="task-deadline">'+icon('clock')+'<span><strong>EXECUTION DEADLINE</strong>'+esc(date(t.deadline))+'</span></div><div class="task-progress-wrap"><div class="task-progress-label"><span>'+t.verified_count+' of '+t.store_count+' stores verified</span><strong>'+pct+'%</strong></div><div class="progress" role="progressbar" aria-label="Verified store executions" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100"><span style="width:'+pct+'%;'+(complete?'background:#2e8b63':'')+'"></span></div></div></div><div class="taskfoot"><span class="muted">'+esc(t.pending_count?t.pending_count+' awaiting review':t.creator)+'</span>'+(deleted?button('Restore RS','restore-audit:'+t.id,'btn-small'): '<a href="#/audits/'+t.id+'">View standard '+icon('arrow')+'</a>')+'</div></article>';
     }).join('')+'</div>';
   }
-  async function audits(){const r=await api('/audits?page='+state.page);shell(head('Retail standards','Every instruction, deadline and execution in one place.',auditor()?button('Create retail standard','new-audit','btn-primary','plus'):'')+taskCards(r.items)+pager(state.page,r.total,12));setPagerLimits(state.page,r.total,12);}
+  async function audits(){
+    const deleted=reviewer()&&state.showDeletedRS;
+    const r=await api('/audits?page='+state.page+(deleted?'&deleted=1':''));
+    const actions=(reviewer()?button(deleted?'Active RS':'Deleted RS','toggle-deleted'):'')+(auditor()?button('Create retail standard','new-audit','btn-primary','plus'):'');
+    shell(head(deleted?'Deleted retail standards':'Retail standards',deleted?'Restore deleted standards with their store evidence and review history.':'Every instruction, deadline and execution in one place.',actions)+(deleted?'<div class="notice info">Deleted standards are hidden from active workspaces. Restoring one preserves its original submissions and deadlines.</div>':'')+(deleted&&!r.items.length?'<div class="panel">'+empty('No deleted retail standards','Deleted standards will appear here so RS Audit can restore them.')+'</div>':taskCards(r.items))+pager(state.page,r.total,12));setPagerLimits(state.page,r.total,12);
+  }
   function storeResults(r){
     return (r.items.length?'<div class="table-wrap"><table><thead><tr><th>Area</th><th>Store ID</th><th>Store name</th><th>Status</th><th></th></tr></thead><tbody>'+r.items.map(s=>'<tr><td>'+esc(s.area)+'</td><td class="code">'+esc(s.code)+'</td><td><strong>'+esc(s.name)+'</strong></td><td>'+badge(s.active?'approved':'rejected',s.active?'Active':'Inactive')+'</td><td>'+button('Manage','edit-store:'+s.id,'btn-small')+'</td></tr>').join('')+'</tbody></table></div>':empty('Add your store network','Import a CSV with Area, Store ID and Store Name, or add stores individually.',button('Import store list','import','btn-primary','upload')))+pager(state.page,r.total);
   }
@@ -849,17 +968,32 @@ function frontend(brandAssets) {
       '<div class="panel"><div class="panelhead"><h2>Team access</h2></div><div class="actions" id="account-filters" style="margin-bottom:18px">'+accountFilters(result.counts)+'</div><div class="toolbar"><input class="search" id="account-search" aria-label="Search accounts" placeholder="Search name or email address" value="'+esc(state.userSearch||'')+'"><span class="muted" id="account-summary" style="font-size:12px;align-self:center">'+summary+'</span></div><div id="account-results">'+accountResults(result)+'</div></div>');setPagerLimits(state.page,result.total);
   }
   async function userModal(userId){const u=state.userRows.find(u=>u.id===userId);modal('Review account access','<form id="user-form" data-id="'+u.id+'"><p><strong>'+esc(u.name)+'</strong><br><small>'+esc(u.email)+'</small></p>'+select('Approved position','role',['Store Manager','Store Officer','Area Manager','RS Audit','Regional Manager'],u.role)+select('Account status','status',[['pending','Awaiting approval'],['approved','Approved'],['rejected','Rejected / access suspended']],u.status)+'<div class="field"><label>Assigned stores</label><div id="user-store-picker"><span class="spinner"></span>Loading stores…</div><small>Store Managers and Store Officers: one store. Area Managers: multiple stores. RS Audit and Regional Manager: access across all stores.</small></div><button class="btn btn-primary" type="submit">Save access</button></form>');await mountStorePicker(document.getElementById('user-store-picker'),u.stores.map(s=>s.id));}
-  async function newAudit(){modal('Create retail standard','<form id="audit-form">'+field('Retail standard title','title','text','','required maxlength="150" placeholder="e.g. Holiday display execution"')+textarea('Instructions','instructions','','required maxlength="12000" placeholder="Explain what stores need to execute and photograph."')+field('Deadline · Philippine time','deadline','datetime-local','','required')+'<label class="checkbox"><input type="checkbox" name="allStores" id="all-stores" checked>Assign to all currently active stores</label><div id="audit-store-picker" hidden></div><div class="notice info">You can attach memo pictures after creating this standard. New stores can be assigned later.</div><button type="submit" class="btn btn-yellow">Create retail standard</button></form>');}
+  async function newAudit(){
+    if(state.creatingAudit){toast('Please wait for the current RS creation to finish.');return;}
+    modal('Create retail standard','<form id="audit-form" data-request-id="'+crypto.randomUUID()+'">'+field('Retail standard title','title','text','','required maxlength="150" placeholder="e.g. Holiday display execution"')+textarea('Instructions','instructions','','required maxlength="12000" placeholder="Explain what stores need to execute and photograph."')+field('Deadline · Philippine time','deadline','datetime-local','','required')+'<label class="checkbox"><input type="checkbox" name="allStores" id="all-stores" checked>Assign to all currently active stores</label><div id="audit-store-picker" hidden></div><div class="notice info">You can attach memo pictures after creating this standard. Duplicate clicks and retries will not create another RS.</div><button type="submit" class="btn btn-yellow">Create retail standard</button></form>');
+  }
+  function localDeadline(value){return new Date(new Date(value).getTime()+8*3600000).toISOString().slice(0,16);}
+  async function editAudit(){
+    const a=state.audit.audit,value=localDeadline(a.deadline);
+    modal('Edit retail standard','<form id="edit-audit-form" data-id="'+a.id+'" data-version="'+a.version+'" data-deadline-value="'+value+'" data-original-deadline="'+esc(a.deadline)+'">'+field('Retail standard title','title','text',a.title,'required maxlength="150"')+textarea('Instructions','instructions',a.instructions,'required maxlength="12000"')+field('Deadline · Philippine time','deadline','datetime-local',value,'required')+'<small class="muted">Store-specific correction deadlines stay unchanged.</small>'+
+      (state.audit.photos.length?'<div class="field" style="margin-top:22px"><label>Memo pictures</label><div class="photos memo-edit-photos">'+state.audit.photos.map(p=>'<div class="photo"><img data-photo-img="'+p.id+'" data-no-preview alt="'+esc(p.filename)+'" loading="lazy" style="cursor:default"><div><span title="'+esc(p.filename)+'">'+esc(p.filename)+'</span></div><label class="memo-removal"><input type="checkbox" name="removeMemoIds" value="'+p.id+'">Remove memo</label></div>').join('')+'</div><small>You can attach new memo pictures after saving.</small></div>':'')+
+      '<div class="notice info" style="margin-top:20px">Changes apply to all assigned stores. Existing execution photos, submissions and review history are preserved. Use Assign stores to add more stores.</div><div class="actions"><button type="submit" class="btn btn-primary">Save changes</button>'+button('Cancel','close')+'</div></form>',true);
+    await loadPhotos(state.audit.photos);
+  }
+  function deleteAuditModal(){
+    const a=state.audit.audit;
+    modal('Delete retail standard?','<p><strong>'+esc(a.title)+'</strong></p><p class="muted" style="font-size:12px">This removes the RS from active store workspaces and stops further execution changes. Photos, submissions and review history are retained.</p><div class="notice info">RS Audit can restore it from the Deleted RS list.</div><div class="actions">'+button('Delete RS','confirm-delete-audit:'+a.id,'btn-danger','', 'data-version="'+a.version+'"')+button('Cancel','close')+'</div>');
+  }
   async function auditDetail(auditId){
     const r=await api('/audits/'+auditId+'?page='+state.page),a=r.audit;state.audit=r;
-    shell('<a class="back" href="#/audits">'+icon('back')+'Retail standards</a>'+head(esc(a.title),'Deadline: '+esc(date(a.deadline))+' · Philippine time',auditor()?button('Assign stores','assign-stores','', 'store'):'')+'<div class="panel"><div class="eyebrow" style="margin-bottom:15px">EXECUTION INSTRUCTIONS</div><p class="instructions">'+esc(a.instructions)+'</p><div class="panelhead" style="margin-top:25px"><h3 style="margin:0">Memo attachments</h3>'+(auditor()?button('Attach memo pictures','upload-memo','btn-small','upload'):'')+'</div><div class="photos" id="memo-photos">'+(r.photos.length?photoCards(r.photos,false):'<p class="muted" style="font-size:12px">No memo pictures attached.</p>')+'</div></div><div class="panel"><div class="panelhead"><div><h2>Store execution</h2><p>Review progress and open each store’s shared submission</p></div></div><div class="table-wrap"><table><thead><tr><th>Store</th><th>Area</th><th>Status</th><th>Submission</th><th></th></tr></thead><tbody>'+r.assignments.map(s=>'<tr><td><strong>'+esc(s.store_name)+'</strong><small>'+esc(s.store_code)+'</small></td><td>'+esc(s.area)+'</td><td>'+badge(s.status)+(s.status!=='verified'&&new Date(s.correction_deadline||a.deadline)<new Date()?' '+badge('overdue','Overdue'):'')+'</td><td>'+esc(s.submitted_at?date(s.submitted_at):'Not yet submitted')+(s.correction_deadline?'<small>Correction due '+esc(date(s.correction_deadline))+'</small>':'')+'</td><td><a class="btn btn-small" href="#/assignments/'+s.id+'">Open '+icon('arrow')+'</a></td></tr>').join('')+'</tbody></table></div>'+pager(state.page,r.total)+'</div>');setPagerLimits(state.page,r.total);loadPhotos(r.photos);
+    shell('<a class="back" href="#/audits">'+icon('back')+'Retail standards</a>'+head(esc(a.title),'Deadline: '+esc(date(a.deadline))+' · Philippine time',(auditor()?button('Assign stores','assign-stores','', 'store'):'')+(reviewer()?button('Edit RS','edit-audit')+button('Delete RS','delete-audit','btn-danger'):''))+'<div class="panel"><div class="eyebrow" style="margin-bottom:15px">EXECUTION INSTRUCTIONS</div><p class="instructions">'+esc(a.instructions)+'</p><div class="panelhead" style="margin-top:25px"><h3 style="margin:0">Memo attachments</h3>'+(auditor()?button('Attach memo pictures','upload-memo','btn-small','upload'):'')+'</div><div class="photos" id="memo-photos">'+(r.photos.length?photoCards(r.photos,false):'<p class="muted" style="font-size:12px">No memo pictures attached.</p>')+'</div></div><div class="panel"><div class="panelhead"><div><h2>Store execution</h2><p>Review progress and open each store’s shared submission</p></div></div><div class="table-wrap"><table><thead><tr><th>Store</th><th>Area</th><th>Status</th><th>Submission</th><th></th></tr></thead><tbody>'+r.assignments.map(s=>'<tr><td><strong>'+esc(s.store_name)+'</strong><small>'+esc(s.store_code)+'</small></td><td>'+esc(s.area)+'</td><td>'+badge(s.status)+(s.status!=='verified'&&new Date(s.correction_deadline||a.deadline)<new Date()?' '+badge('overdue','Overdue'):'')+'</td><td>'+esc(s.submitted_at?date(s.submitted_at):'Not yet submitted')+(s.correction_deadline?'<small>Correction due '+esc(date(s.correction_deadline))+'</small>':'')+'</td><td><a class="btn btn-small" href="#/assignments/'+s.id+'">Open '+icon('arrow')+'</a></td></tr>').join('')+'</tbody></table></div>'+pager(state.page,r.total)+'</div>');setPagerLimits(state.page,r.total);loadPhotos(r.photos);
   }
   function photoCards(photos,remove){return photos.map(p=>'<div class="photo" data-photo="'+p.id+'"><img data-photo-img="'+p.id+'" alt="'+esc(p.filename)+'" loading="lazy"><div><span>'+esc(p.filename)+'</span>'+(remove?'<button data-action="remove-photo:'+p.id+'" aria-label="Remove '+esc(p.filename)+'">Remove</button>':'')+'</div></div>').join('');}
   async function loadPhotos(photos){
     const signal=navigationController?.signal;
     const attach=(photo,url)=>document.querySelectorAll('[data-photo-img="'+photo.id+'"]').forEach(img=>{
       img.decoding='async';img.src=url;
-      img.onclick=()=>modal(photo.filename,'<img class="full" alt="'+esc(photo.filename)+'" src="'+esc(url)+'">',true);
+      img.onclick=img.hasAttribute('data-no-preview')?null:()=>modal(photo.filename,'<img class="full" alt="'+esc(photo.filename)+'" src="'+esc(url)+'">',true);
     });
     const missing=[];
     for(const photo of photos){
@@ -1004,7 +1138,22 @@ function frontend(brandAssets) {
       else if(form.id==='register'){const receipt=await api('/auth/register',{method:'POST',body:{...data,storeIds}});state.registrationReceipt=receipt.email;location.hash='#/login';toast('Account requested for '+receipt.email+'. Please wait for admin approval.');}
       else if(form.id==='store-form'){await api('/admin/stores'+(form.dataset.id?'/'+form.dataset.id:''),{method:form.dataset.id?'PATCH':'POST',body:{...data,active:form.elements.active?.checked??true}});closeModal();toast('Store saved.');await render();}
       else if(form.id==='user-form'){await api('/admin/users/'+form.dataset.id,{method:'PATCH',body:{...data,storeIds}});closeModal();toast('Account access updated.');await render();}
-      else if(form.id==='audit-form'){const result=await api('/audits',{method:'POST',body:{...data,storeIds,allStores:form.elements.allStores.checked,deadline:toUTC(data.deadline)}});closeModal();location.hash='#/audits/'+result.id;toast('Retail standard created. You can now attach memo pictures.');}
+      else if(form.id==='audit-form'){
+        if(state.creatingAudit)return;
+        state.creatingAudit=true;if(submit)submit.textContent='Creating retail standard…';
+        const close=form.closest('.modal')?.querySelector('.close');if(close)close.disabled=true;
+        try{
+          const result=await api('/audits',{method:'POST',body:{...data,storeIds,requestId:form.dataset.requestId,allStores:form.elements.allStores.checked,deadline:toUTC(data.deadline)}});
+          state.showDeletedRS=false;closeModal();location.hash='#/audits/'+result.id;
+          toast(result.replayed?'This RS was already created. Opened the existing standard.':'Retail standard created. You can now attach memo pictures.');
+        }finally{state.creatingAudit=false;if(submit)submit.textContent='Create retail standard';if(close)close.disabled=false;}
+      }
+      else if(form.id==='edit-audit-form'){
+        const removeMemoIds=[...form.querySelectorAll('[name="removeMemoIds"]:checked')].map(input=>input.value);
+        const deadline=data.deadline===form.dataset.deadlineValue?form.dataset.originalDeadline:toUTC(data.deadline);
+        await api('/audits/'+form.dataset.id,{method:'PATCH',body:{title:data.title,instructions:data.instructions,deadline,version:Number(form.dataset.version),removeMemoIds}});
+        closeModal();await render();toast('RS updated. Existing store submissions and review history are preserved.');
+      }
       else if(form.id==='comment-form'){await api('/assignments/'+state.assignment.assignment.id+'/comments',{method:'POST',body:data});await render();toast('Comment posted.');}
       else if(form.id==='review-form'){await api('/assignments/'+state.assignment.assignment.id+'/review',{method:'POST',body:{status:data.status,comment:data.comment,correctionDeadline:toUTC(data.deadline),version:state.assignment.assignment.version}});closeModal();await render();toast('Review saved.');}
       else if(form.id==='reopen-form'){await api('/assignments/'+state.assignment.assignment.id+'/reopen',{method:'POST',body:{deadline:toUTC(data.deadline),reason:data.comment}});closeModal();await render();toast('Submission reopened.');}
@@ -1017,7 +1166,7 @@ function frontend(brandAssets) {
     const target=event.target.closest('[data-action]');if(!target)return;const [action,value]=target.dataset.action.split(':');
     if(target.disabled)return;
     try{
-      if(action==='close'){if(state.upload?.busy){toast('Finish or skip the current photo first.');return;}state.upload=null;closeModal();}
+      if(action==='close'){if(state.creatingAudit){toast('Please wait for RS creation to finish.');return;}if(state.upload?.busy){toast('Finish or skip the current photo first.');return;}state.upload=null;closeModal();}
       else if(action==='menu')document.querySelector('.sidebar').classList.toggle('open');
       else if(action==='logout'){await api('/auth/logout',{method:'POST',body:{}});navigationController?.abort();photoURLCache.clear();state.user=null;location.hash='#/login';authPage();}
       else if(action==='refresh')await render();
@@ -1028,6 +1177,17 @@ function frontend(brandAssets) {
       else if(action==='edit-store')storeModal(state.storeRows.find(s=>s.id===value));
       else if(action==='edit-user')await userModal(value);
       else if(action==='new-audit')await newAudit();
+      else if(action==='edit-audit')await editAudit();
+      else if(action==='delete-audit')deleteAuditModal();
+      else if(action==='toggle-deleted'){state.showDeletedRS=!state.showDeletedRS;state.page=1;await render();}
+      else if(action==='confirm-delete-audit'){
+        target.disabled=true;await api('/audits/'+value,{method:'DELETE',body:{version:Number(target.dataset.version)}});
+        closeModal();state.showDeletedRS=false;location.hash='#/audits';toast('RS deleted from active workspaces. Its history is retained in Deleted RS.');
+      }
+      else if(action==='restore-audit'){
+        target.disabled=true;const restored=await api('/audits/'+value+'/restore',{method:'POST',body:{}});
+        state.showDeletedRS=false;location.hash='#/audits/'+restored.id;toast('RS restored with its submissions and history.');
+      }
       else if(action==='confirm-import'){target.disabled=true;const r=await api('/admin/stores/import',{method:'POST',body:{csv:state.csv,digest:state.preview.digest}});closeModal();toast('Import complete: '+r.added+' added, '+r.updated+' updated.');await render();}
       else if(action==='assign-stores'){modal('Assign additional stores','<form id="assign-form"><p class="muted" style="font-size:12px">Existing assignments and deadlines remain. Select stores to add.</p><div id="assign-picker"></div><button type="submit" class="btn btn-primary" style="margin-top:18px">Assign selected stores</button></form>');await mountStorePicker(document.getElementById('assign-picker'));}
       else if(action==='upload-memo')await showUpload('memo');
@@ -1080,7 +1240,7 @@ function frontend(brandAssets) {
   });
   document.addEventListener('keydown',event=>{
     const m=document.querySelector('.modal');if(!m){if(event.key==='Escape')document.querySelector('.sidebar.open')?.classList.remove('open');return;}
-    if(event.key==='Escape'&&!state.upload?.busy)closeModal();
+    if(event.key==='Escape'&&!state.upload?.busy&&!state.creatingAudit)closeModal();
     if(event.key==='Tab'){const focus=[...m.querySelectorAll('button:not(:disabled),input:not([hidden]),textarea,select,a[href]')].filter(e=>e.offsetParent!==null);if(!focus.length)return;const first=focus[0],last=focus.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}}
   });
   let installPrompt;
@@ -1136,7 +1296,7 @@ app.use((err,req,res,next)=>{
   if(res.headersSent)return next(err);
   const status=err.status|| (err.code==='23505'?409:err.code==='23503'?400:500);
   if(status>=500) console.error('Request failed:',req.method,req.path,err.code||err.name);
-  res.status(status).json({error:status>=500?'The service is temporarily unavailable. Check cloud configuration and try again.':err.code==='23505'?'That Store ID or account already exists.':err.code==='23503'?'A referenced record is no longer available.':err.message});
+  res.status(status).json({error:status>=500?'The service is temporarily unavailable. Check cloud configuration and try again.':err.code==='23505'?(String(err.constraint||'').startsWith('audits_')?'A matching retail standard or creation request already exists. Refresh the RS list before trying again.':'That Store ID or account already exists.'):err.code==='23503'?'A referenced record is no longer available.':err.message,...(err.existingAuditId?{existingAuditId:err.existingAuditId}:{})});
 });
 
 module.exports=app;
