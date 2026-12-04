@@ -4,7 +4,7 @@
  * Deployment: GitHub -> Vercel (Express preset), or Railway (npm start).
  * Set Vercel Function Region to Singapore in project settings.
  * Required: DATABASE_URL (Neon pooled URL with sslmode=verify-full), APP_ORIGIN
- * (exact https://your-domain), ADMIN_EMAIL, ADMIN_PASSWORD (12+ characters).
+ * (exact https://your-domain), ADMIN_EMAIL, ADMIN_PASSWORD (non-empty).
  * Storage: R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET.
  * Optional: CRON_SECRET (32+ random characters); call POST /api/admin/cleanup
  * as admin, or GET /api/maintenance with Authorization: Bearer CRON_SECRET.
@@ -129,7 +129,7 @@ async function initDB() {
   if (!initPromise) initPromise = transaction(async db => {
     await q("SELECT pg_advisory_xact_lock(731285912)", [], db);
     await q(SCHEMA, [], db);
-    if (config.adminEmail && config.adminPassword.length >= 12) {
+    if (config.adminEmail && config.adminPassword.length > 0) {
       const exists = await q('SELECT id FROM users WHERE email=$1', [config.adminEmail], db);
       if (!exists.rowCount) await q("INSERT INTO users(id,email,name,password_hash,role,status) VALUES($1,$2,'Regional Manager',$3,'Regional Manager','approved')", [uuid(), config.adminEmail, await bcrypt.hash(config.adminPassword, 12)], db);
     }
@@ -193,7 +193,7 @@ function parseStores(csv) {
 }
 
 app.get('/api/health', (req, res) => res.json({ app: config.name, databaseConfigured: !!pool, storageConfigured: storageReady,
-  originConfigured: !!config.origin, adminConfigured: !!(config.adminEmail && config.adminPassword.length >= 12) }));
+  originConfigured: !!config.origin, adminConfigured: !!(config.adminEmail && config.adminPassword.length > 0) }));
 app.use('/api', async (req, res, next) => {
   try {
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
