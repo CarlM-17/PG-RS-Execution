@@ -30,7 +30,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const sharp = require('sharp');
 const { parse: parseCSV } = require('csv-parse/sync');
-const { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+const { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, ListObjectsV2Command } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 
 const config = {
@@ -55,7 +55,7 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.json({ limit: '2mb' }));
-const pool = config.database ? new Pool({ connectionString: config.database, max: 5, idleTimeoutMillis: 10000, connectionTimeoutMillis: 15000, allowExitOnIdle: true }) : null;
+const pool = config.database ? new Pool({ connectionString: config.database, max: 5, idleTimeoutMillis: 60000, connectionTimeoutMillis: 15000, allowExitOnIdle: true }) : null;
 if (pool) pool.on('error', () => console.error('Database pool connection failed.'));
 const storageReady = !!(config.bucket && process.env.R2_ACCOUNT_ID && process.env.R2_ACCESS_KEY_ID && process.env.R2_SECRET_ACCESS_KEY);
 const s3 = storageReady ? new S3Client({ region: 'auto', endpoint: 'https://' + process.env.R2_ACCOUNT_ID + '.r2.cloudflarestorage.com',
@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS photos (
  object_key text NOT NULL, staging_key text NOT NULL, state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','ready')),
  filename text NOT NULL, content_type text NOT NULL, bytes integer NOT NULL, max_bytes integer NOT NULL,
  removed boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS thumb_key text;
 CREATE INDEX IF NOT EXISTS photos_assignment ON photos(assignment_id,state,removed);
 CREATE INDEX IF NOT EXISTS photos_audit ON photos(audit_id,kind,state);
 CREATE TABLE IF NOT EXISTS revisions (
@@ -140,7 +141,7 @@ CREATE INDEX IF NOT EXISTS activity_created ON activity(created_at DESC);
 `;
 // Persist the schema version so each new Vercel instance only checks readiness,
 // instead of rerunning every CREATE TABLE/INDEX and taking the migration lock.
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 let initPromise;
 async function schemaReady(db = pool) {
   try {
@@ -281,7 +282,9 @@ app.use('/api', async (req, res, next) => {
 });
 app.get('/api/public/stores', async (req, res) => {
   const search = str(String(req.query.search || ''), 100);
-  res.json((await q('SELECT id,code,name,area FROM stores WHERE active AND (name ILIKE $1 OR code ILIKE $1 OR area ILIKE $1) ORDER BY area,code LIMIT 100 OFFSET $2', ['%' + search + '%', (page(req) - 1) * 100])).rows);
+  // all=1 returns every match in one request; paging remains for older open clients.
+  const all = req.query.all === '1';
+  res.json((await q('SELECT id,code,name,area FROM stores WHERE active AND (name ILIKE $1 OR code ILIKE $1 OR area ILIKE $1) ORDER BY area,code' + (all ? '' : ' LIMIT 100 OFFSET $2'), all ? ['%' + search + '%'] : ['%' + search + '%', (page(req) - 1) * 100])).rows);
 });
 app.post('/api/auth/register', async (req, res) => {
   await rateLimit('register:' + req.ip, 10);
@@ -310,7 +313,7 @@ app.post('/api/auth/register', async (req, res) => {
       if(existing.rowCount) fail(409,'An account already exists for '+email+'. Use another email, or ask your Regional Manager to find this address in Account approvals → All accounts.');
       fail(409,'The account was not saved. Ask your Regional Manager to check the database configuration, then try again.');
     }
-    for (const storeId of storeIds) await q('INSERT INTO user_stores VALUES($1,$2)', [userId,storeId], db);
+    await q('INSERT INTO user_stores(user_id,store_id) SELECT $1::uuid,unnest($2::uuid[])', [userId,storeIds], db);
     await log(db, userId, 'account_requested', userId);
   });
   res.status(201).json({ email,message: 'Account request received. Your Regional Manager must approve access before you can sign in.' });
@@ -433,7 +436,7 @@ app.patch('/api/admin/users/:id', async (req, res) => {
     if (valid.rowCount!==storeIds.length) fail(400,'Select active stores only.');
     await q('UPDATE users SET role=$1,status=$2 WHERE id=$3',[role,status,userId],db);
     await q('DELETE FROM user_stores WHERE user_id=$1',[userId],db);
-    for (const storeId of storeIds) await q('INSERT INTO user_stores VALUES($1,$2)',[userId,storeId],db);
+    await q('INSERT INTO user_stores(user_id,store_id) SELECT $1::uuid,unnest($2::uuid[])',[userId,storeIds],db);
     if (old.role!==role || status!=='approved') await q('DELETE FROM sessions WHERE user_id=$1',[userId],db);
     await log(db,req.user.id,'user_access_updated',userId,{role,status,storeIds});
   });
@@ -564,7 +567,7 @@ app.post('/api/audits/:id/assign', async (req,res) => {
     const previousStores=await auditStoreIds(audit.id,db),combined=[...new Set([...previousStores,...storeIds])];
     const contentHash=auditContentHash(audit,combined)===auditContentHash(audit,previousStores)?audit.content_hash:
       await rejectDuplicateAudit(audit,combined,db,audit.id);
-    for(const s of stores.rows) await q('INSERT INTO assignments(id,audit_id,store_id) VALUES($1,$2,$3) ON CONFLICT(audit_id,store_id) DO NOTHING',[uuid(),req.params.id,s.id],db);
+    await q('INSERT INTO assignments(id,audit_id,store_id) SELECT gen_random_uuid(),$1::uuid,s FROM unnest($2::uuid[]) AS s ON CONFLICT(audit_id,store_id) DO NOTHING',[audit.id,stores.rows.map(s=>s.id)],db);
     await q('UPDATE audits SET content_hash=$1,version=version+1,updated_at=now(),updated_by=$2 WHERE id=$3',[contentHash,req.user.id,audit.id],db);
     await log(db,req.user.id,'rs_stores_assigned',req.params.id,{storeIds});
   });
@@ -663,49 +666,96 @@ app.post('/api/photos/presign', async (req,res) => {
   const url = await getSignedUrl(s3,new PutObjectCommand({Bucket:config.bucket,Key:staging,ContentType:type}),{expiresIn:300,signableHeaders:new Set(['content-type'])});
   res.json({id:photoId,url});
 });
+// Completion checks access, processes the image with no transaction open (so slow
+// uploads cannot hold row locks or pool connections), then re-checks under locks.
+async function checkUpload(user,photoId,db=pool,lock=false) {
+  const parent=(await q('SELECT audit_id,kind FROM photos WHERE id=$1',[photoId],db)).rows[0];
+  if(!parent)fail(404,'Upload not found.');
+  await accessAudit(user,parent.audit_id,db,lock?(parent.kind==='memo'?true:'share'):false);
+  const p = (await q('SELECT * FROM photos WHERE id=$1'+(lock?' FOR UPDATE':''),[photoId],db)).rows[0];
+  if(!p||p.user_id!==user.id) fail(404,'Upload not found.');
+  if(p.kind==='memo') requireAudit({user});
+  else {
+    if(!isStore(user)) fail(403,'Store access is required.');
+    const a = await accessAssignment(user,p.assignment_id,db,lock);
+    if(!editable(a)) fail(409,'The deadline has passed or this submission is locked.');
+  }
+  return p;
+}
+async function sanitizeUpload(p) {
+  const object = await s3.send(new GetObjectCommand({Bucket:config.bucket,Key:p.staging_key}));
+  if(!object.ContentLength||object.ContentLength>p.max_bytes||object.ContentLength!==p.bytes) { object.Body?.destroy(); fail(400,'Uploaded photo size does not match.'); }
+  const input = Buffer.from(await object.Body.transformToByteArray());
+  let output;
+  try {
+    const image = sharp(input,{limitInputPixels:25000000,animated:false,failOn:'error'});
+    const metadata = await image.metadata();
+    if(!['jpeg','webp','png'].includes(metadata.format)||metadata.pages>1) fail(400,'Unsupported image content.');
+    output = await image.rotate().resize({width:p.max_bytes>config.standardBytes?2400:1600,height:p.max_bytes>config.standardBytes?2400:1600,fit:'inside',withoutEnlargement:true}).webp({quality:85}).toBuffer();
+    if(output.length>p.max_bytes) output = await sharp(output).webp({quality:65}).toBuffer();
+    if(output.length>p.max_bytes) fail(400,'Photo is still too large. Try standard compression again.');
+  } catch(e) { if(e.status) throw e; fail(400,'Image could not be decoded. Choose a valid photo.'); }
+  return output;
+}
+const thumbKeyFor = key => key.replace(/\.webp$/,'.thumb.webp');
+// Removes an attempt's files unless the database accepted them. If that cannot be
+// confirmed, the files are kept.
+async function discardUpload(photoId,key) {
+  try {
+    const row=(await q('SELECT object_key FROM photos WHERE id=$1',[photoId])).rows[0];
+    if(row?.object_key!==key) for(const Key of [key,thumbKeyFor(key)]) await s3.send(new DeleteObjectCommand({Bucket:config.bucket,Key}));
+  } catch { console.error('Unused photo file could not be removed.'); }
+}
 app.post('/api/photos/:id/complete', async (req,res) => {
   if(!s3) fail(503,'Photo storage is not configured.');
-  await transaction(async db => {
-    const parent=(await q('SELECT audit_id,kind FROM photos WHERE id=$1',[id(req.params.id)],db)).rows[0];
-    if(!parent)fail(404,'Upload not found.');
-    await accessAudit(req.user,parent.audit_id,db,parent.kind==='memo'?true:'share');
-    const p = (await q('SELECT * FROM photos WHERE id=$1 FOR UPDATE',[id(req.params.id)],db)).rows[0];
-    if(!p||p.user_id!==req.user.id) fail(404,'Upload not found.');
-    if(p.kind==='memo') requireAudit(req);
-    else {
-      if(!isStore(req.user)) fail(403,'Store access is required.');
-      const a = await accessAssignment(req.user,p.assignment_id,db,true);
-      if(!editable(a)) fail(409,'The deadline has passed or this submission is locked.');
-    }
-    if(p.state==='ready') return;
-    if(Date.now()-new Date(p.created_at).getTime()>3600000) fail(410,'Upload expired. Select the photo again.');
-    const object = await s3.send(new GetObjectCommand({Bucket:config.bucket,Key:p.staging_key}));
-    if(!object.ContentLength||object.ContentLength>p.max_bytes||object.ContentLength!==p.bytes) { object.Body?.destroy(); fail(400,'Uploaded photo size does not match.'); }
-    const input = Buffer.from(await object.Body.transformToByteArray());
-    let output;
-    try {
-      const image = sharp(input,{limitInputPixels:25000000,animated:false,failOn:'error'});
-      const metadata = await image.metadata();
-      if(!['jpeg','webp','png'].includes(metadata.format)||metadata.pages>1) fail(400,'Unsupported image content.');
-      output = await image.rotate().resize({width:p.max_bytes>config.standardBytes?2400:1600,height:p.max_bytes>config.standardBytes?2400:1600,fit:'inside',withoutEnlargement:true}).webp({quality:85}).toBuffer();
-      if(output.length>p.max_bytes) output = await sharp(output).webp({quality:65}).toBuffer();
-      if(output.length>p.max_bytes) fail(400,'Photo is still too large. Try standard compression again.');
-    } catch(e) { if(e.status) throw e; fail(400,'Image could not be decoded. Choose a valid photo.'); }
-    await s3.send(new PutObjectCommand({Bucket:config.bucket,Key:p.object_key,Body:output,ContentType:'image/webp',CacheControl:'private, max-age=300'}));
-    await q("UPDATE photos SET state='ready',bytes=$1,content_type='image/webp' WHERE id=$2",[output.length,p.id],db);
-    if(p.assignment_id) await markExecutionPhotosChanged(p.assignment_id,db);
-    else await q('UPDATE audits SET version=version+1,updated_at=now(),updated_by=$1 WHERE id=$2',[req.user.id,p.audit_id],db);
-    await log(db,req.user.id,'photo_added',p.id,{kind:p.kind,assignment:p.assignment_id});
-  });
+  const photoId=id(req.params.id);
+  const pending=await checkUpload(req.user,photoId);
+  if(pending.state==='ready') return res.json({ok:true});
+  if(Date.now()-new Date(pending.created_at).getTime()>3600000) fail(410,'Upload expired. Select the photo again.');
+  const output=await sanitizeUpload(pending);
+  // Photo grids load this small copy; the full photo loads only when opened.
+  const thumb=await sharp(output).resize({width:480,height:480,fit:'inside',withoutEnlargement:true}).webp({quality:70}).toBuffer();
+  // Each attempt writes its own key, so a late duplicate cannot overwrite an accepted photo.
+  const key=pending.object_key.replace(/\.webp$/,'-'+crypto.randomBytes(8).toString('hex')+'.webp');
+  const thumbKey=thumbKeyFor(key);
+  let accepted;
+  try {
+    await s3.send(new PutObjectCommand({Bucket:config.bucket,Key:key,Body:output,ContentType:'image/webp',CacheControl:'private, max-age=300'}));
+    await s3.send(new PutObjectCommand({Bucket:config.bucket,Key:thumbKey,Body:thumb,ContentType:'image/webp',CacheControl:'private, max-age=300'}));
+    accepted = await transaction(async db => {
+      const p=await checkUpload(req.user,photoId,db,true);
+      if(p.state==='ready') return false;
+      await q("UPDATE photos SET state='ready',object_key=$1,bytes=$2,thumb_key=$3,content_type='image/webp' WHERE id=$4",[key,output.length,thumbKey,p.id],db);
+      if(p.assignment_id) await markExecutionPhotosChanged(p.assignment_id,db);
+      else await q('UPDATE audits SET version=version+1,updated_at=now(),updated_by=$1 WHERE id=$2',[req.user.id,p.audit_id],db);
+      await log(db,req.user.id,'photo_added',p.id,{kind:p.kind,assignment:p.assignment_id});
+      return true;
+    });
+  } catch(e) { await discardUpload(photoId,key); throw e; }
+  if(!accepted) await discardUpload(photoId,key);
   res.json({ok:true});
 });
+// Sign photo links against a shared time window so the same photo yields a
+// byte-identical URL to every request within that window; the browser can then
+// reuse its cached copy across reloads instead of fetching it again. The
+// trade-off is that a leaked link stays valid for up to PHOTO_URL_TTL seconds
+// (30 min) instead of 5. ResponseCacheControl tells the browser how long to
+// keep the image, matched to the window so it refetches when the URL rotates.
+const PHOTO_URL_WINDOW = 900, PHOTO_URL_TTL = 1800;
+function signPhoto(Key) {
+  const windowMs = PHOTO_URL_WINDOW * 1000, windowStart = Math.floor(Date.now() / windowMs) * windowMs;
+  return getSignedUrl(s3, new GetObjectCommand({ Bucket: config.bucket, Key, ResponseCacheControl: 'private, max-age=' + PHOTO_URL_WINDOW }),
+    { expiresIn: PHOTO_URL_TTL, signingDate: new Date(windowStart) });
+}
 async function photoViewURLs(user, photoIds) {
   if(!s3) fail(503,'Photo storage is not configured.');
-  const photos = (await q(`SELECT p.id,p.object_key FROM photos p JOIN audits r ON r.id=p.audit_id WHERE r.deleted_at IS NULL AND p.id=ANY($1::uuid[]) AND p.state='ready'
+  const photos = (await q(`SELECT p.id,p.object_key,p.thumb_key FROM photos p JOIN audits r ON r.id=p.audit_id WHERE r.deleted_at IS NULL AND p.id=ANY($1::uuid[]) AND p.state='ready'
     AND ($2::boolean OR EXISTS(SELECT 1 FROM assignments a JOIN user_stores us ON us.store_id=a.store_id
       WHERE us.user_id=$3 AND a.audit_id=p.audit_id AND (p.assignment_id IS NULL OR a.id=p.assignment_id)))`,[photoIds,isAudit(user),user.id])).rows;
   if(photos.length!==photoIds.length) fail(403,'One or more photos are unavailable or outside your assigned stores.');
-  return Promise.all(photos.map(async p=>({id:p.id,url:await getSignedUrl(s3,new GetObjectCommand({Bucket:config.bucket,Key:p.object_key}),{expiresIn:300})})));
+  const sign=signPhoto;
+  // Photos saved before thumbnails existed fall back to the full image.
+  return Promise.all(photos.map(async p=>{const url=await sign(p.object_key);return{id:p.id,url,thumbUrl:p.thumb_key?await sign(p.thumb_key):url};}));
 }
 app.get('/api/photos/urls', async (req,res) => {
   const photoIds=[...new Set(String(req.query.ids||'').split(',').filter(Boolean))];
@@ -733,6 +783,14 @@ app.delete('/api/photos/:id', async (req,res) => {
     await log(db,req.user.id,'photo_removed',p.id,{assignment:a.id});
   }); res.json({ok:true});
 });
+// Removes files left by completion attempts that stopped before saving.
+async function removeStrayUploads(p,keep=[]) {
+  try {
+    const prefix=p.object_key.replace(/(-[0-9a-f]{16})?\.webp$/,'-');
+    const found=await s3.send(new ListObjectsV2Command({Bucket:config.bucket,Prefix:prefix}));
+    for(const item of found.Contents||[]) if(!keep.includes(item.Key)) await s3.send(new DeleteObjectCommand({Bucket:config.bucket,Key:item.Key}));
+  } catch { console.error('Stray photo files could not be checked.'); }
+}
 async function cleanup() {
   let removed=0;
   if(s3) {
@@ -740,10 +798,11 @@ async function cleanup() {
     for(const p of pending) {
       await s3.send(new DeleteObjectCommand({Bucket:config.bucket,Key:p.staging_key}));
       await s3.send(new DeleteObjectCommand({Bucket:config.bucket,Key:p.object_key}));
+      await removeStrayUploads(p);
       await q("DELETE FROM photos WHERE id=$1 AND state='pending'",[p.id]); removed++;
     }
-    const ready = (await q("SELECT id,staging_key FROM photos WHERE state='ready' AND staging_key<>'' AND created_at<now()-interval '1 hour' LIMIT 100")).rows;
-    for(const p of ready) { await s3.send(new DeleteObjectCommand({Bucket:config.bucket,Key:p.staging_key})); await q("UPDATE photos SET staging_key='' WHERE id=$1",[p.id]); }
+    const ready = (await q("SELECT id,staging_key,object_key,thumb_key FROM photos WHERE state='ready' AND staging_key<>'' AND created_at<now()-interval '1 hour' LIMIT 100")).rows;
+    for(const p of ready) { await removeStrayUploads(p,[p.object_key,p.thumb_key]); await s3.send(new DeleteObjectCommand({Bucket:config.bucket,Key:p.staging_key})); await q("UPDATE photos SET staging_key='' WHERE id=$1",[p.id]); }
   }
   await q('DELETE FROM sessions WHERE expires_at<now()');
   await q('DELETE FROM rate_limits WHERE expires_at<now()');
@@ -765,7 +824,7 @@ const ICON_VERSION = hash(APP_ICON_BASE64).slice(0,12);
 const CSS = `
 [hidden]{display:none!important}button:disabled{cursor:not-allowed!important}.mobile-dismiss{display:none}.drawer-shade{display:none}@media(max-width:760px){.mobile-dismiss{display:block;position:absolute;right:8px;top:6px;border:0;background:transparent;color:white;font-size:26px;width:36px;height:36px}.shell:has(.sidebar.open) .drawer-shade{display:block;position:fixed;inset:0;border:0;background:#07172e77;z-index:19}}
 :root{--navy:#10294c;--navy-dark:#0a1d38;--yellow:#ffcf35;--ink:#172e4d;--muted:#68778c;--line:#e1e7ef;--bg:#f4f6fa;--green:#167b59;--radius:16px;font-family:Inter,Segoe UI,Arial,sans-serif;color:var(--ink);background:var(--bg);font-synthesis:none}
-*{box-sizing:border-box}body{margin:0}button,input,textarea,select{font:inherit}button,a,input,select,textarea{-webkit-tap-highlight-color:transparent}button,a{touch-action:manipulation}button{cursor:pointer}button:disabled{opacity:.55;cursor:wait}button:focus-visible,a:focus-visible{outline:3px solid #5a8de0;outline-offset:3px}a{color:inherit}h1,h2,h3,p{margin-top:0}h1{font-size:30px;letter-spacing:-1px;margin-bottom:8px}h2{font-size:21px;letter-spacing:-.4px}h3{font-size:16px}p{line-height:1.6}small,.muted{color:var(--muted)}small{font-size:12px}.eyebrow{text-transform:uppercase;letter-spacing:1.8px;font-size:11px;font-weight:800;color:var(--muted)}.shell{display:grid;grid-template-columns:245px 1fr;min-height:100dvh}.sidebar{background:var(--navy);color:white;position:fixed;inset:0 auto 0 0;width:245px;display:flex;flex-direction:column;padding:30px 20px;z-index:20}.brand{display:flex;gap:12px;align-items:center;text-decoration:none}.mark{width:43px;height:43px;border-radius:12px;background:var(--yellow);color:var(--navy);display:grid;place-items:center;font-weight:900;font-size:18px;flex-shrink:0}.brand strong{display:block;font-size:16px}.brand small{color:#a5b6cf;display:block;margin-top:4px;font-size:10px;letter-spacing:1.5px}.nav-label{color:#a4b6cf;margin:43px 14px 12px;font-size:10px;letter-spacing:1.8px}.nav{display:grid;gap:7px}.nav a{display:flex;align-items:center;gap:12px;text-decoration:none;color:#c3cfe1;padding:13px 15px;border-radius:10px;font-size:13px;font-weight:600}.nav a.active{background:var(--yellow);color:var(--navy)}.nav a:hover{background:#ffffff12}.nav a.active:hover{background:var(--yellow)}.nav svg{width:19px;height:19px}.side-bottom{margin-top:auto;border-top:1px solid #ffffff20;padding-top:20px}.avatar{display:grid;place-items:center;background:#e9eef5;color:var(--navy);width:36px;height:36px;border-radius:50%;font-size:12px;font-weight:800;flex-shrink:0}.user-row{display:flex;align-items:center;gap:10px}.user-row small{display:block;color:#a5b6cf;margin-top:4px;font-size:10px}.logout{margin-top:15px;color:#cad5e6;background:none;border:0;font-size:12px;padding:8px}.workspace{grid-column:2;min-width:0}.topbar{height:78px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 38px;gap:12px}.topbar small{font-size:12px}.top-right{display:flex;align-items:center;gap:16px}.online{font-size:11px;background:#eef8f2;color:#227352;padding:7px 10px;border-radius:20px}.dot{display:inline-block;width:6px;height:6px;background:#36a875;border-radius:50%;margin-right:6px}.main{padding:35px 38px 60px;max-width:1550px;margin:auto}.pagehead{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:27px}.pagehead p{color:var(--muted);margin:0;font-size:13px}.btn{border:1px solid var(--line);border-radius:9px;padding:11px 16px;background:#fff;color:var(--ink);font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;text-decoration:none}.btn svg{width:16px;height:16px}.btn-primary{background:var(--navy);color:#fff;border-color:var(--navy)}.btn-yellow{background:var(--yellow);border-color:var(--yellow);color:var(--navy)}.btn-danger{color:#ac3347;border-color:#f0d6dc;background:#fff7f8}.btn-small{padding:7px 10px;min-height:34px;font-size:11px}.actions{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:17px;margin-bottom:27px}.stat{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:21px;position:relative}.stat small{display:block;margin-bottom:15px;font-size:12px}.stat strong{font-size:30px;letter-spacing:-1px}.stat .stat-icon{position:absolute;right:17px;top:17px;background:#f1f4f9;border-radius:10px;padding:9px;color:var(--navy)}.stat-icon svg{display:block;width:18px;height:18px}.stat .caption{font-size:10px;color:var(--muted);margin-top:9px}.stat.gold{border-top:3px solid var(--yellow)}.panel{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:24px;margin-bottom:22px}.panelhead{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}.panelhead h2{margin:0;font-size:17px}.panelhead p{margin:6px 0 0;font-size:12px;color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}.task{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:22px;display:flex;flex-direction:column;gap:15px;transition:box-shadow .2s}.task:hover{box-shadow:0 8px 24px #10294c0a}.task h3{font-size:17px;margin:0;line-height:1.4}.task p{font-size:12px;color:var(--muted);margin:0;white-space:pre-line;overflow-wrap:anywhere}.task .desc{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:38px}.task .taskfoot{display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--line);padding-top:15px;margin-top:auto;font-size:11px}.taskfoot a{text-decoration:none;font-weight:800}.progress{height:5px;background:#edf1f6;border-radius:4px;overflow:hidden}.progress span{display:block;height:100%;background:var(--yellow)}.badge{font-size:10px;font-weight:700;padding:6px 9px;border-radius:6px;display:inline-block;background:#edf1f7;color:#52667e;white-space:nowrap}.badge.verified{background:#eaf6ef;color:#16734b}.badge.pending_review{background:#fff6d7;color:#8c6713}.badge.needs_correction,.badge.overdue{background:#fff0eb;color:#ab543c}.badge.pending{background:#fff6d7;color:#8c6713}.badge.approved{background:#eaf6ef;color:#16734b}.badge.rejected{background:#fbecef;color:#a73a50}.notice{border:1px solid #ead795;background:#fff9e5;border-radius:11px;padding:14px 17px;font-size:12px;line-height:1.7;margin-bottom:22px}.notice.info{background:#ecf2fb;border-color:#d1deef}.empty{padding:48px 20px;text-align:center}.empty .emptyicon{margin:0 auto 18px;background:#eff3f9;border-radius:18px;width:64px;height:64px;display:grid;place-items:center}.emptyicon svg{width:28px;height:28px;color:#7a90ad}.empty h3{margin-bottom:8px}.empty p{font-size:13px;color:var(--muted);max-width:420px;margin:0 auto 20px}.toolbar{display:flex;justify-content:space-between;gap:12px;margin-bottom:18px;flex-wrap:wrap}.search{max-width:340px;min-width:200px}.field{margin-bottom:17px}.field label{display:block;font-size:12px;font-weight:700;margin-bottom:8px}.field input,.field textarea,.field select,input.search{width:100%;border:1px solid #d9e1eb;border-radius:9px;padding:11px 12px;color:var(--ink);background:white;font-size:13px;min-height:43px;outline:none}.field input:focus,.field textarea:focus,.field select:focus,input.search:focus{border-color:#809cbe;box-shadow:0 0 0 3px #10294c0a}.field textarea{min-height:110px;resize:vertical}.field small{display:block;margin-top:6px;line-height:1.5}.field select[multiple]{min-height:150px}.field-row{display:grid;grid-template-columns:1fr 1fr;gap:16px}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font-size:12px}th{background:#f7f9fc;color:#6b7a8e;font-size:10px;text-transform:uppercase;letter-spacing:.8px;padding:13px 14px;white-space:nowrap}td{padding:15px 14px;border-bottom:1px solid #edf0f5;vertical-align:middle}td strong{font-size:12px}td small{display:block;margin-top:5px}tr:last-child td{border-bottom:0}.code{font-family:Consolas,monospace;color:#5b6d85;font-size:12px}.pager{display:flex;align-items:center;justify-content:flex-end;gap:13px;margin-top:18px;font-size:11px;color:var(--muted)}.dropzone{border:2px dashed #cfd9e7;background:#f9fbfd;border-radius:13px;padding:35px 20px;text-align:center;margin-bottom:20px}.dropzone svg{width:32px;height:32px;color:#7b8faa;margin-bottom:10px}.dropzone p{font-size:12px;color:var(--muted);margin:10px 0 0}.file-label{cursor:pointer}.split{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(280px,1fr);gap:22px}.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:12px}.photo{border:1px solid var(--line);border-radius:11px;overflow:hidden;background:#f6f8fb}.photo img{width:100%;height:145px;object-fit:cover;display:block;cursor:zoom-in}.photo div{padding:9px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:10px}.photo span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.photo button{background:none;border:0;color:#ad4354;font-size:11px;min-width:35px;min-height:32px}.comment{padding:15px 0;border-bottom:1px solid var(--line)}.comment p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;margin:9px 0}.comment-head{display:flex;justify-content:space-between;font-size:11px;gap:10px}.timeline{padding:12px 0;border-bottom:1px solid var(--line);font-size:12px}.timeline small{display:block;margin-top:6px}.back{font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:6px;text-decoration:none;margin-bottom:20px}.back svg{width:15px}.detail-title{white-space:pre-wrap;overflow-wrap:anywhere}.instructions{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.8}.modal-backdrop{position:fixed;inset:0;background:#07172e88;z-index:100;display:flex;align-items:center;justify-content:center;padding:24px;backdrop-filter:blur(4px)}.modal{background:#fff;border-radius:19px;max-width:620px;width:100%;max-height:90dvh;overflow:auto;padding:28px;box-shadow:0 20px 100px #06132640}.modal.wide{max-width:850px}.modalhead{display:flex;justify-content:space-between;gap:15px;align-items:center;margin-bottom:23px}.modalhead h2{margin:0}.close{border:0;background:#f0f3f8;border-radius:50%;font-size:22px;color:var(--muted);width:34px;height:34px}.modal img.full{max-width:100%;max-height:70dvh;object-fit:contain;display:block;margin:auto}.formerror{background:#fff0f2;color:#a52f48;border-radius:8px;padding:12px;font-size:12px;white-space:pre-line;margin-bottom:15px}.toast{position:fixed;bottom:26px;right:26px;background:var(--navy);color:#fff;box-shadow:0 8px 35px #10294c30;border-left:4px solid var(--yellow);padding:15px 20px;border-radius:10px;font-size:12px;z-index:200;max-width:90vw}.auth-page{min-height:100dvh;display:grid;grid-template-columns:1fr 1fr}.auth-story{background:var(--navy);color:#fff;padding:60px 65px;display:flex;flex-direction:column;position:relative;overflow:hidden}.auth-story:after{content:'';position:absolute;width:450px;height:450px;right:-180px;bottom:-220px;border:65px solid #ffffff06;border-radius:50%;pointer-events:none}.auth-copy{margin:auto 0;padding:55px 0}.auth-copy .eyebrow{color:var(--yellow);margin-bottom:22px}.auth-copy h1{font-size:51px;line-height:1.12;letter-spacing:-1.9px;max-width:480px}.auth-copy h1 em{font-style:normal;color:var(--yellow)}.auth-copy p{color:#afbed2;max-width:360px;font-size:14px;margin-top:24px}.auth-features{display:flex;gap:25px;margin-top:40px;flex-wrap:wrap}.auth-features div{border-left:2px solid var(--yellow);padding-left:12px;font-size:12px;color:#dbe4f0;line-height:1.6}.auth-footer{font-size:10px;color:#8fa3bf;letter-spacing:1px}.auth-form{padding:45px;display:flex;align-items:center;justify-content:center;background:#fff}.auth-inner{max-width:420px;width:100%}.auth-inner h2{font-size:29px;margin-bottom:10px}.auth-inner>.muted{font-size:13px;margin-bottom:27px}.auth-inner .btn{width:100%;font-size:13px}.auth-switch{font-size:12px;text-align:center;margin-top:22px;color:var(--muted)}.auth-switch a{font-weight:700;color:var(--navy)}.checklist{display:grid;gap:9px;font-size:12px;margin:15px 0}.checklist span{padding:9px 12px;border-radius:7px;background:#f0f4f9}.checkbox{display:flex;gap:9px;align-items:center;font-size:12px;margin:15px 0}.checkbox input{accent-color:var(--navy);width:17px;height:17px}.loading{padding:60px;text-align:center;color:var(--muted);font-size:13px}.spinner{display:inline-block;width:18px;height:18px;border:2px solid #d5dfec;border-top-color:var(--navy);border-radius:50%;animation:spin 1s linear infinite;margin-right:9px;vertical-align:middle}@keyframes spin{to{transform:rotate(360deg)}}.mobile-menu{display:none;background:none;border:0;padding:8px}.mobile-menu svg{width:23px;height:23px}.mobile-brand{display:none}.import-summary{display:flex;gap:16px;margin-bottom:18px;font-size:12px}.import-summary strong{font-size:22px;display:block;margin-bottom:4px}.step-label{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:15px}.offline{background:#fff0cc;color:#7a5b09;padding:10px;text-align:center;font-size:12px}.upload-row{padding:10px 0;font-size:12px;border-bottom:1px solid var(--line)}.upload-row progress{width:100%;height:7px;accent-color:var(--navy)}.upload-preview{display:flex;align-items:center;gap:14px;margin-bottom:18px}.upload-preview img{width:110px;height:100px;border-radius:10px;object-fit:cover}.store-checks{max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:9px;padding:10px}.store-checks label{display:flex;align-items:center;gap:9px;font-size:12px;padding:8px}.store-checks input{accent-color:var(--navy)}
+*{box-sizing:border-box}body{margin:0}button,input,textarea,select{font:inherit}button,a,input,select,textarea{-webkit-tap-highlight-color:transparent}button,a{touch-action:manipulation}button{cursor:pointer}button:disabled{opacity:.55;cursor:wait}button:focus-visible,a:focus-visible{outline:3px solid #5a8de0;outline-offset:3px}a{color:inherit}h1,h2,h3,p{margin-top:0}h1{font-size:30px;letter-spacing:-1px;margin-bottom:8px}h2{font-size:21px;letter-spacing:-.4px}h3{font-size:16px}p{line-height:1.6}small,.muted{color:var(--muted)}small{font-size:12px}.eyebrow{text-transform:uppercase;letter-spacing:1.8px;font-size:11px;font-weight:800;color:var(--muted)}.shell{display:grid;grid-template-columns:245px 1fr;min-height:100dvh}.sidebar{background:var(--navy);color:white;position:fixed;inset:0 auto 0 0;width:245px;display:flex;flex-direction:column;padding:30px 20px;z-index:20}.brand{display:flex;gap:12px;align-items:center;text-decoration:none}.mark{width:43px;height:43px;border-radius:12px;background:var(--yellow);color:var(--navy);display:grid;place-items:center;font-weight:900;font-size:18px;flex-shrink:0}.brand strong{display:block;font-size:16px}.brand small{color:#a5b6cf;display:block;margin-top:4px;font-size:10px;letter-spacing:1.5px}.nav-label{color:#a4b6cf;margin:43px 14px 12px;font-size:10px;letter-spacing:1.8px}.nav{display:grid;gap:7px}.nav a{display:flex;align-items:center;gap:12px;text-decoration:none;color:#c3cfe1;padding:13px 15px;border-radius:10px;font-size:13px;font-weight:600}.nav a.active{background:var(--yellow);color:var(--navy)}.nav a:hover{background:#ffffff12}.nav a.active:hover{background:var(--yellow)}.nav svg{width:19px;height:19px}.side-bottom{margin-top:auto;border-top:1px solid #ffffff20;padding-top:20px}.avatar{display:grid;place-items:center;background:#e9eef5;color:var(--navy);width:36px;height:36px;border-radius:50%;font-size:12px;font-weight:800;flex-shrink:0}.user-row{display:flex;align-items:center;gap:10px}.user-row small{display:block;color:#a5b6cf;margin-top:4px;font-size:10px}.logout{margin-top:15px;color:#cad5e6;background:none;border:0;font-size:12px;padding:8px}.workspace{grid-column:2;min-width:0}.topbar{height:78px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 38px;gap:12px}.topbar small{font-size:12px}.top-right{display:flex;align-items:center;gap:16px}.online{font-size:11px;background:#eef8f2;color:#227352;padding:7px 10px;border-radius:20px}.dot{display:inline-block;width:6px;height:6px;background:#36a875;border-radius:50%;margin-right:6px}.main{padding:35px 38px 60px;max-width:1550px;margin:auto}.pagehead{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:27px}.pagehead p{color:var(--muted);margin:0;font-size:13px}.btn{border:1px solid var(--line);border-radius:9px;padding:11px 16px;background:#fff;color:var(--ink);font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;text-decoration:none}.btn svg{width:16px;height:16px}.btn-primary{background:var(--navy);color:#fff;border-color:var(--navy)}.btn-yellow{background:var(--yellow);border-color:var(--yellow);color:var(--navy)}.btn-danger{color:#ac3347;border-color:#f0d6dc;background:#fff7f8}.btn-small{padding:7px 10px;min-height:34px;font-size:11px}.actions{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:17px;margin-bottom:27px}.stat{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:21px;position:relative}.stat small{display:block;margin-bottom:15px;font-size:12px}.stat strong{font-size:30px;letter-spacing:-1px}.stat .stat-icon{position:absolute;right:17px;top:17px;background:#f1f4f9;border-radius:10px;padding:9px;color:var(--navy)}.stat-icon svg{display:block;width:18px;height:18px}.stat .caption{font-size:10px;color:var(--muted);margin-top:9px}.stat.gold{border-top:3px solid var(--yellow)}.panel{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:24px;margin-bottom:22px}.panelhead{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}.panelhead h2{margin:0;font-size:17px}.panelhead p{margin:6px 0 0;font-size:12px;color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}.task{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:22px;display:flex;flex-direction:column;gap:15px;transition:box-shadow .2s}.task:hover{box-shadow:0 8px 24px #10294c0a}.task h3{font-size:17px;margin:0;line-height:1.4}.task p{font-size:12px;color:var(--muted);margin:0;white-space:pre-line;overflow-wrap:anywhere}.task .desc{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:38px}.task .taskfoot{display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--line);padding-top:15px;margin-top:auto;font-size:11px}.taskfoot a{text-decoration:none;font-weight:800}.progress{height:5px;background:#edf1f6;border-radius:4px;overflow:hidden}.progress span{display:block;height:100%;background:var(--yellow)}.badge{font-size:10px;font-weight:700;padding:6px 9px;border-radius:6px;display:inline-block;background:#edf1f7;color:#52667e;white-space:nowrap}.badge.verified{background:#eaf6ef;color:#16734b}.badge.pending_review{background:#fff6d7;color:#8c6713}.badge.needs_correction,.badge.overdue{background:#fff0eb;color:#ab543c}.badge.pending{background:#fff6d7;color:#8c6713}.badge.approved{background:#eaf6ef;color:#16734b}.badge.rejected{background:#fbecef;color:#a73a50}.notice{border:1px solid #ead795;background:#fff9e5;border-radius:11px;padding:14px 17px;font-size:12px;line-height:1.7;margin-bottom:22px}.notice.info{background:#ecf2fb;border-color:#d1deef}.empty{padding:48px 20px;text-align:center}.empty .emptyicon{margin:0 auto 18px;background:#eff3f9;border-radius:18px;width:64px;height:64px;display:grid;place-items:center}.emptyicon svg{width:28px;height:28px;color:#7a90ad}.empty h3{margin-bottom:8px}.empty p{font-size:13px;color:var(--muted);max-width:420px;margin:0 auto 20px}.toolbar{display:flex;justify-content:space-between;gap:12px;margin-bottom:18px;flex-wrap:wrap}.search{max-width:340px;min-width:200px}.field{margin-bottom:17px}.field label{display:block;font-size:12px;font-weight:700;margin-bottom:8px}.field input,.field textarea,.field select,input.search{width:100%;border:1px solid #d9e1eb;border-radius:9px;padding:11px 12px;color:var(--ink);background:white;font-size:13px;min-height:43px;outline:none}.field input:focus,.field textarea:focus,.field select:focus,input.search:focus{border-color:#809cbe;box-shadow:0 0 0 3px #10294c0a}.field textarea{min-height:110px;resize:vertical}.field small{display:block;margin-top:6px;line-height:1.5}.field select[multiple]{min-height:150px}.field-row{display:grid;grid-template-columns:1fr 1fr;gap:16px}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font-size:12px}th{background:#f7f9fc;color:#6b7a8e;font-size:10px;text-transform:uppercase;letter-spacing:.8px;padding:13px 14px;white-space:nowrap}td{padding:15px 14px;border-bottom:1px solid #edf0f5;vertical-align:middle}td strong{font-size:12px}td small{display:block;margin-top:5px}tr:last-child td{border-bottom:0}.code{font-family:Consolas,monospace;color:#5b6d85;font-size:12px}.pager{display:flex;align-items:center;justify-content:flex-end;gap:13px;margin-top:18px;font-size:11px;color:var(--muted)}.dropzone{border:2px dashed #cfd9e7;background:#f9fbfd;border-radius:13px;padding:35px 20px;text-align:center;margin-bottom:20px}.dropzone svg{width:32px;height:32px;color:#7b8faa;margin-bottom:10px}.dropzone p{font-size:12px;color:var(--muted);margin:10px 0 0}.file-label{cursor:pointer}.split{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(280px,1fr);gap:22px}.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:12px}.photo{border:1px solid var(--line);border-radius:11px;overflow:hidden;background:#f6f8fb}.photo img{width:100%;height:145px;object-fit:cover;display:block;cursor:zoom-in}.photo div{padding:9px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:10px}.photo span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.photo button{background:none;border:0;color:#ad4354;font-size:11px;min-width:35px;min-height:32px}.comment{padding:15px 0;border-bottom:1px solid var(--line)}.comment p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;margin:9px 0}.comment-head{display:flex;justify-content:space-between;font-size:11px;gap:10px}.timeline{padding:12px 0;border-bottom:1px solid var(--line);font-size:12px}.timeline small{display:block;margin-top:6px}.back{font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:6px;text-decoration:none;margin-bottom:20px}.back svg{width:15px}.detail-title{white-space:pre-wrap;overflow-wrap:anywhere}.instructions{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.8}.modal-backdrop{position:fixed;inset:0;background:#07172e88;z-index:100;display:flex;align-items:center;justify-content:center;padding:24px}.modal{background:#fff;border-radius:19px;max-width:620px;width:100%;max-height:90dvh;overflow:auto;padding:28px;box-shadow:0 20px 100px #06132640}.modal.wide{max-width:850px}.modalhead{display:flex;justify-content:space-between;gap:15px;align-items:center;margin-bottom:23px}.modalhead h2{margin:0}.close{border:0;background:#f0f3f8;border-radius:50%;font-size:22px;color:var(--muted);width:34px;height:34px}.modal img.full{max-width:100%;max-height:70dvh;object-fit:contain;display:block;margin:auto}.formerror{background:#fff0f2;color:#a52f48;border-radius:8px;padding:12px;font-size:12px;white-space:pre-line;margin-bottom:15px}.toast{position:fixed;bottom:26px;right:26px;background:var(--navy);color:#fff;box-shadow:0 8px 35px #10294c30;border-left:4px solid var(--yellow);padding:15px 20px;border-radius:10px;font-size:12px;z-index:200;max-width:90vw}.auth-page{min-height:100dvh;display:grid;grid-template-columns:1fr 1fr}.auth-story{background:var(--navy);color:#fff;padding:60px 65px;display:flex;flex-direction:column;position:relative;overflow:hidden}.auth-story:after{content:'';position:absolute;width:450px;height:450px;right:-180px;bottom:-220px;border:65px solid #ffffff06;border-radius:50%;pointer-events:none}.auth-copy{margin:auto 0;padding:55px 0}.auth-copy .eyebrow{color:var(--yellow);margin-bottom:22px}.auth-copy h1{font-size:51px;line-height:1.12;letter-spacing:-1.9px;max-width:480px}.auth-copy h1 em{font-style:normal;color:var(--yellow)}.auth-copy p{color:#afbed2;max-width:360px;font-size:14px;margin-top:24px}.auth-features{display:flex;gap:25px;margin-top:40px;flex-wrap:wrap}.auth-features div{border-left:2px solid var(--yellow);padding-left:12px;font-size:12px;color:#dbe4f0;line-height:1.6}.auth-footer{font-size:10px;color:#8fa3bf;letter-spacing:1px}.auth-form{padding:45px;display:flex;align-items:center;justify-content:center;background:#fff}.auth-inner{max-width:420px;width:100%}.auth-inner h2{font-size:29px;margin-bottom:10px}.auth-inner>.muted{font-size:13px;margin-bottom:27px}.auth-inner .btn{width:100%;font-size:13px}.auth-switch{font-size:12px;text-align:center;margin-top:22px;color:var(--muted)}.auth-switch a{font-weight:700;color:var(--navy)}.checklist{display:grid;gap:9px;font-size:12px;margin:15px 0}.checklist span{padding:9px 12px;border-radius:7px;background:#f0f4f9}.checkbox{display:flex;gap:9px;align-items:center;font-size:12px;margin:15px 0}.checkbox input{accent-color:var(--navy);width:17px;height:17px}.loading{padding:60px;text-align:center;color:var(--muted);font-size:13px}.spinner{display:inline-block;width:18px;height:18px;border:2px solid #d5dfec;border-top-color:var(--navy);border-radius:50%;animation:spin 1s linear infinite;margin-right:9px;vertical-align:middle}@keyframes spin{to{transform:rotate(360deg)}}.mobile-menu{display:none;background:none;border:0;padding:8px}.mobile-menu svg{width:23px;height:23px}.mobile-brand{display:none}.import-summary{display:flex;gap:16px;margin-bottom:18px;font-size:12px}.import-summary strong{font-size:22px;display:block;margin-bottom:4px}.step-label{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:15px}.offline{background:#fff0cc;color:#7a5b09;padding:10px;text-align:center;font-size:12px}.upload-row{padding:10px 0;font-size:12px;border-bottom:1px solid var(--line)}.upload-row progress{width:100%;height:7px;accent-color:var(--navy)}.upload-preview{display:flex;align-items:center;gap:14px;margin-bottom:18px}.upload-preview img{width:110px;height:100px;border-radius:10px;object-fit:cover}.store-checks{max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:9px;padding:10px}.store-checks label{display:flex;align-items:center;gap:9px;font-size:12px;padding:8px}.store-checks input{accent-color:var(--navy)}
 @media(min-width:1500px){.main{padding-top:42px}}@media(max-width:1100px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.sidebar{width:210px;padding:25px 15px}.shell{grid-template-columns:210px 1fr}.main{padding:28px 24px}.topbar{padding:0 24px}.stats{gap:10px}.stat{padding:18px 14px}.stat .stat-icon{display:none}.auth-story{padding:45px}.auth-copy h1{font-size:42px}.split{grid-template-columns:1fr}}
 @media(max-width:760px){.shell{display:block}.sidebar{transform:translateX(-100%);transition:transform .2s;width:245px}.sidebar.open{transform:translateX(0);box-shadow:15px 0 70px #10294c44}.workspace{width:100%}.topbar{height:65px;padding:0 17px}.topbar>.muted{display:none}.mobile-menu{display:block}.mobile-brand{display:block;font-size:13px;font-weight:800}.top-right{gap:8px}.top-right>.avatar{display:none}.top-right>small{display:none}.main{padding:25px 17px 45px}.pagehead{align-items:flex-start;gap:12px;margin-bottom:22px}.pagehead h1{font-size:25px}.pagehead p{font-size:12px}.pagehead>.actions{justify-content:flex-end}.pagehead .btn{padding:10px 12px;font-size:11px}.stats{grid-template-columns:1fr 1fr;gap:11px;margin-bottom:23px}.stat{padding:16px}.stat strong{font-size:27px}.stat small{margin-bottom:10px}.grid{grid-template-columns:1fr}.panel{padding:18px}.panelhead{align-items:flex-start}.panelhead h2{font-size:16px}.panelhead .actions{justify-content:flex-end}.auth-page{display:block}.auth-story{padding:25px}.auth-copy{padding:35px 0 15px}.auth-copy h1{font-size:34px;max-width:330px}.auth-copy p{margin-top:18px;font-size:12px}.auth-features,.auth-footer{display:none}.auth-form{padding:32px 24px}.auth-inner h2{font-size:25px}.auth-inner>.muted{margin-bottom:23px}.modal-backdrop{padding:12px}.modal{padding:22px;max-height:94dvh}.modalhead h2{font-size:19px}.field-row{grid-template-columns:1fr;gap:0}.photos{grid-template-columns:repeat(2,minmax(0,1fr))}.photo img{height:145px}.toolbar .search{max-width:none;flex:1}.toast{bottom:16px;right:16px}.online{font-size:10px}.task{padding:20px}}
 `;
@@ -784,6 +843,18 @@ body{background:var(--bg)}h1{font-size:29px;font-weight:740;letter-spacing:-1px;
 .memo-edit-photos .photo img{height:110px}.memo-edit-photos .photo div{min-height:32px;padding:8px 10px}.field .memo-removal{display:flex;align-items:center;gap:8px;padding:10px;margin:0;font-size:11px;font-weight:500}.field .memo-removal input[type=checkbox]{width:17px;min-height:17px;height:17px;margin:0;padding:0;flex:none;accent-color:var(--navy)}
 @media(max-width:760px){.pagehead p,.brief-content p,.panelhead p{font-size:12px}.brief-scope{font-size:10px}.stat small{font-size:11px}.stat .caption{font-size:10px}.task p{font-size:12px}.task-deadline span{font-size:11px}.task .taskfoot,.taskfoot a{font-size:11px}.live-clock>span{font-size:9px}.live-clock>strong{font-size:12px}.field input,.field select,.field textarea,input.search,.auth-inner .field input{font-size:16px!important}.field label,.auth-inner .field label{font-size:12px}.btn-small{min-height:40px}.sidebar .nav a{font-size:13px}.auth-copy>p,.auth-inner>.muted,.auth-switch{font-size:12px}}
 @media(max-width:360px){.live-clock>span{font-size:8px}.live-clock>strong{font-size:11px}.brief-content p{font-size:11px}}
+@media(max-width:600px){
+table.cards,table.cards tbody,table.cards tr,table.cards td{display:block}
+table.cards thead{display:none}
+table.cards tr{border:1px solid var(--line);border-radius:11px;background:#fff;padding:6px 15px;margin-bottom:12px;box-shadow:0 2px 5px #10294c02}
+table.cards td{position:relative;min-height:40px;padding:11px 0 11px 42%;text-align:right;border-bottom:1px solid #f1f4f8;overflow-wrap:anywhere;font-size:12px}
+table.cards td:last-child{border-bottom:0}
+table.cards td::before{content:attr(data-label);position:absolute;left:0;top:11px;width:38%;padding-right:10px;text-align:left;font-size:10px;font-weight:650;letter-spacing:.5px;text-transform:uppercase;line-height:1.4;color:var(--muted)}
+table.cards td small{display:block;margin-top:3px}
+table.cards td.cell-action{padding:12px 0 4px;text-align:center}
+table.cards td.cell-action::before{display:none}
+table.cards td.cell-action .btn{width:100%}
+}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 `;
 
@@ -889,7 +960,12 @@ function frontend(brandAssets) {
       (!register&&state.registrationReceipt?'<div class="notice info" role="status"><strong>Account request received</strong><br><span>'+esc(state.registrationReceipt)+' is awaiting Regional Manager approval.</span></div>':'')+'<form id="'+(register?'register':'login')+'">'+(register?field('Full name','name','text','','required maxlength="100" autocomplete="name"'):'')+field('Email address','email','email','','required autocomplete="email"')+field('Password','password','password','','required '+(register?'maxlength="72" ':'')+'autocomplete="'+(register?'new-password':'current-password')+'"')+(register?field('Confirm password','confirmPassword','password','','required maxlength="72" autocomplete="new-password" aria-describedby="password-match-hint"')+'<p id="password-match-hint" role="status" aria-live="polite" style="font-size:12px;margin-top:-8px"></p>':'')+(register?select('Requested position','role',['Store Manager','Store Officer','Area Manager','RS Audit'])+'<div id="registration-stores"><div class="field"><label for="store-search">Find your store</label><input id="store-search" placeholder="Search area, store ID or store name"></div><div id="store-picker"></div></div><p class="muted" style="font-size:11px">Store users select one store; Area Managers can select multiple stores.</p>':'')+'<button class="btn btn-yellow" type="submit">'+(register?'Request access':'Sign in')+icon('arrow')+'</button></form><div class="auth-switch">'+(register?'Already approved? <a href="#/login">Sign in</a>':'New to PG RS Execution? <a href="#/register">Request an account</a>')+'</div>')+'</div></section></div>';
     if(register&&configured) mountStorePicker(document.getElementById('store-picker'),[],'single').catch(e=>{if(e.name!=='AbortError'&&document.getElementById('register'))errorIn(document.getElementById('register'),e);});
   }
-  async function fetchStores(search='') {let all=[],p=1;while(true){const rows=await api('/public/stores?search='+encodeURIComponent(search)+'&page='+p);all.push(...rows);if(rows.length<100)break;p++;}return all;}
+  let storeListCache=null;
+  async function fetchStores(search='') {
+    if(storeListCache&&storeListCache.search===search&&storeListCache.expires>Date.now())return storeListCache.rows;
+    const rows=await api('/public/stores?all=1&search='+encodeURIComponent(search));
+    storeListCache={search,rows,expires:Date.now()+60000};return rows;
+  }
   async function mountStorePicker(container,selected=[],mode='multiple',search='') {
     const rows=await fetchStores(search);
     if(!container.isConnected)return;
@@ -925,7 +1001,7 @@ function frontend(brandAssets) {
     shell(head(deleted?'Deleted retail standards':'Retail standards',deleted?'Restore deleted standards with their store evidence and review history.':'Every instruction, deadline and execution in one place.',actions)+(deleted?'<div class="notice info">Deleted standards are hidden from active workspaces. Restoring one preserves its original submissions and deadlines.</div>':'')+(deleted&&!r.items.length?'<div class="panel">'+empty('No deleted retail standards','Deleted standards will appear here so RS Audit can restore them.')+'</div>':taskCards(r.items))+pager(state.page,r.total,12));setPagerLimits(state.page,r.total,12);
   }
   function storeResults(r){
-    return (r.items.length?'<div class="table-wrap"><table><thead><tr><th>Area</th><th>Store ID</th><th>Store name</th><th>Status</th><th></th></tr></thead><tbody>'+r.items.map(s=>'<tr><td>'+esc(s.area)+'</td><td class="code">'+esc(s.code)+'</td><td><strong>'+esc(s.name)+'</strong></td><td>'+badge(s.active?'approved':'rejected',s.active?'Active':'Inactive')+'</td><td>'+button('Manage','edit-store:'+s.id,'btn-small')+'</td></tr>').join('')+'</tbody></table></div>':empty('Add your store network','Import a CSV with Area, Store ID and Store Name, or add stores individually.',button('Import store list','import','btn-primary','upload')))+pager(state.page,r.total);
+    return (r.items.length?'<div class="table-wrap"><table class="cards"><thead><tr><th>Area</th><th>Store ID</th><th>Store name</th><th>Status</th><th></th></tr></thead><tbody>'+r.items.map(s=>'<tr><td data-label="Area">'+esc(s.area)+'</td><td class="code" data-label="Store ID">'+esc(s.code)+'</td><td data-label="Store name"><strong>'+esc(s.name)+'</strong></td><td data-label="Status">'+badge(s.active?'approved':'rejected',s.active?'Active':'Inactive')+'</td><td class="cell-action">'+button('Manage','edit-store:'+s.id,'btn-small')+'</td></tr>').join('')+'</tbody></table></div>':empty('Add your store network','Import a CSV with Area, Store ID and Store Name, or add stores individually.',button('Import store list','import','btn-primary','upload')))+pager(state.page,r.total);
   }
   async function stores(){
     const search=state.storeSearch||'',r=await api('/admin/stores?page='+state.page+'&search='+encodeURIComponent(search));state.storeRows=r.items;
@@ -952,7 +1028,7 @@ function frontend(brandAssets) {
   function accountResults(result){
     const rows=result.items,filter=state.userFilter||'pending';
     if(!rows.length)return empty(filter==='pending'?'No pending account requests':'No matching accounts',filter==='pending'?'Already registered emails will not create another request. Check All accounts to find an existing account and its status.':'Search by name or email, or choose another status.',filter==='pending'?button('View all accounts','user-filter:all','btn-primary'):'')+pager(state.page,result.total);
-    return '<div class="table-wrap"><table><thead><tr><th>Member</th><th>Position</th><th>Stores</th><th>Status</th><th></th></tr></thead><tbody>'+rows.map(u=>'<tr><td><strong>'+esc(u.name)+'</strong><small>'+esc(u.email)+'</small></td><td>'+esc(u.role)+'</td><td>'+esc(u.stores.map(s=>s.code).join(', ')||(u.role==='RS Audit'||u.role==='Regional Manager'?'All stores':'No store assigned'))+'</td><td>'+badge(u.status)+'</td><td>'+button('Review access','edit-user:'+u.id,'btn-small')+'</td></tr>').join('')+'</tbody></table></div>'+pager(state.page,result.total);
+    return '<div class="table-wrap"><table class="cards"><thead><tr><th>Member</th><th>Position</th><th>Stores</th><th>Status</th><th></th></tr></thead><tbody>'+rows.map(u=>'<tr><td data-label="Member"><strong>'+esc(u.name)+'</strong><small>'+esc(u.email)+'</small></td><td data-label="Position">'+esc(u.role)+'</td><td data-label="Stores">'+esc(u.stores.map(s=>s.code).join(', ')||(u.role==='RS Audit'||u.role==='Regional Manager'?'All stores':'No store assigned'))+'</td><td data-label="Status">'+badge(u.status)+'</td><td class="cell-action">'+button('Review access','edit-user:'+u.id,'btn-small')+'</td></tr>').join('')+'</tbody></table></div>'+pager(state.page,result.total);
   }
   async function users(){
     const result=await api('/admin/users?meta=1&status='+(state.userFilter||'pending')+'&search='+encodeURIComponent(state.userSearch||'')+'&page='+state.page);
@@ -986,19 +1062,27 @@ function frontend(brandAssets) {
   }
   async function auditDetail(auditId){
     const r=await api('/audits/'+auditId+'?page='+state.page),a=r.audit;state.audit=r;
-    shell('<a class="back" href="#/audits">'+icon('back')+'Retail standards</a>'+head(esc(a.title),'Deadline: '+esc(date(a.deadline))+' · Philippine time',(auditor()?button('Assign stores','assign-stores','', 'store'):'')+(reviewer()?button('Edit RS','edit-audit')+button('Delete RS','delete-audit','btn-danger'):''))+'<div class="panel"><div class="eyebrow" style="margin-bottom:15px">EXECUTION INSTRUCTIONS</div><p class="instructions">'+esc(a.instructions)+'</p><div class="panelhead" style="margin-top:25px"><h3 style="margin:0">Memo attachments</h3>'+(auditor()?button('Attach memo pictures','upload-memo','btn-small','upload'):'')+'</div><div class="photos" id="memo-photos">'+(r.photos.length?photoCards(r.photos,false):'<p class="muted" style="font-size:12px">No memo pictures attached.</p>')+'</div></div><div class="panel"><div class="panelhead"><div><h2>Store execution</h2><p>Review progress and open each store’s shared submission</p></div></div><div class="table-wrap"><table><thead><tr><th>Store</th><th>Area</th><th>Status</th><th>Submission</th><th></th></tr></thead><tbody>'+r.assignments.map(s=>'<tr><td><strong>'+esc(s.store_name)+'</strong><small>'+esc(s.store_code)+'</small></td><td>'+esc(s.area)+'</td><td>'+badge(s.status)+(s.status!=='verified'&&new Date(s.correction_deadline||a.deadline)<new Date()?' '+badge('overdue','Overdue'):'')+'</td><td>'+esc(s.submitted_at?date(s.submitted_at):'Not yet submitted')+(s.correction_deadline?'<small>Correction due '+esc(date(s.correction_deadline))+'</small>':'')+'</td><td><a class="btn btn-small" href="#/assignments/'+s.id+'">Open '+icon('arrow')+'</a></td></tr>').join('')+'</tbody></table></div>'+pager(state.page,r.total)+'</div>');setPagerLimits(state.page,r.total);loadPhotos(r.photos);
+    shell('<a class="back" href="#/audits">'+icon('back')+'Retail standards</a>'+head(esc(a.title),'Deadline: '+esc(date(a.deadline))+' · Philippine time',(auditor()?button('Assign stores','assign-stores','', 'store'):'')+(reviewer()?button('Edit RS','edit-audit')+button('Delete RS','delete-audit','btn-danger'):''))+'<div class="panel"><div class="eyebrow" style="margin-bottom:15px">EXECUTION INSTRUCTIONS</div><p class="instructions">'+esc(a.instructions)+'</p><div class="panelhead" style="margin-top:25px"><h3 style="margin:0">Memo attachments</h3>'+(auditor()?button('Attach memo pictures','upload-memo','btn-small','upload'):'')+'</div><div class="photos" id="memo-photos">'+(r.photos.length?photoCards(r.photos,false):'<p class="muted" style="font-size:12px">No memo pictures attached.</p>')+'</div></div><div class="panel"><div class="panelhead"><div><h2>Store execution</h2><p>Review progress and open each store’s shared submission</p></div></div><div class="table-wrap"><table class="cards"><thead><tr><th>Store</th><th>Area</th><th>Status</th><th>Submission</th><th></th></tr></thead><tbody>'+r.assignments.map(s=>'<tr><td data-label="Store"><strong>'+esc(s.store_name)+'</strong><small>'+esc(s.store_code)+'</small></td><td data-label="Area">'+esc(s.area)+'</td><td data-label="Status">'+badge(s.status)+(s.status!=='verified'&&new Date(s.correction_deadline||a.deadline)<new Date()?' '+badge('overdue','Overdue'):'')+'</td><td data-label="Submission">'+esc(s.submitted_at?date(s.submitted_at):'Not yet submitted')+(s.correction_deadline?'<small>Correction due '+esc(date(s.correction_deadline))+'</small>':'')+'</td><td class="cell-action"><a class="btn btn-small" href="#/assignments/'+s.id+'">Open '+icon('arrow')+'</a></td></tr>').join('')+'</tbody></table></div>'+pager(state.page,r.total)+'</div>');setPagerLimits(state.page,r.total);loadPhotos(r.photos);
   }
   function photoCards(photos,remove){return photos.map(p=>'<div class="photo" data-photo="'+p.id+'"><img data-photo-img="'+p.id+'" alt="'+esc(p.filename)+'" loading="lazy"><div><span>'+esc(p.filename)+'</span>'+(remove?'<button data-action="remove-photo:'+p.id+'" aria-label="Remove '+esc(p.filename)+'">Remove</button>':'')+'</div></div>').join('');}
+  async function openPhoto(photo){
+    // The full image loads only now, so renew its link if the page has been open a while.
+    const cached=photoURLCache.get(photo.id);
+    try{
+      const url=cached&&cached.expires>Date.now()?cached.url:(await api('/photos/'+photo.id+'/view')).url;
+      modal(photo.filename,'<img class="full" alt="'+esc(photo.filename)+'" src="'+esc(url)+'">',true);
+    }catch(e){if(e.name!=='AbortError')toast(e.message);}
+  }
   async function loadPhotos(photos){
     const signal=navigationController?.signal;
-    const attach=(photo,url)=>document.querySelectorAll('[data-photo-img="'+photo.id+'"]').forEach(img=>{
-      img.decoding='async';img.src=url;
-      img.onclick=img.hasAttribute('data-no-preview')?null:()=>modal(photo.filename,'<img class="full" alt="'+esc(photo.filename)+'" src="'+esc(url)+'">',true);
+    const attach=(photo,links)=>document.querySelectorAll('[data-photo-img="'+photo.id+'"]').forEach(img=>{
+      img.decoding='async';img.src=links.thumbUrl||links.url;
+      img.onclick=img.hasAttribute('data-no-preview')?null:()=>openPhoto(photo);
     });
     const missing=[];
     for(const photo of photos){
       const cached=photoURLCache.get(photo.id);
-      if(cached&&cached.expires>Date.now())attach(photo,cached.url);else missing.push(photo);
+      if(cached&&cached.expires>Date.now())attach(photo,cached);else missing.push(photo);
     }
     let cursor=0;
     async function worker(){
@@ -1006,8 +1090,8 @@ function frontend(brandAssets) {
         const batch=missing.slice(cursor,cursor+40);cursor+=40;
         try{
           const response=await api('/photos/urls?ids='+batch.map(p=>p.id).join(','),{signal});
-          const byId=new Map(response.items.map(p=>[p.id,p.url]));
-          for(const photo of batch){const url=byId.get(photo.id);if(url){photoURLCache.set(photo.id,{url,expires:Date.now()+240000});attach(photo,url);}}
+          const byId=new Map(response.items.map(p=>[p.id,p]));
+          for(const photo of batch){const item=byId.get(photo.id);if(item){const links={url:item.url,thumbUrl:item.thumbUrl,expires:Date.now()+840000};photoURLCache.set(photo.id,links);attach(photo,links);}}
           while(photoURLCache.size>500)photoURLCache.delete(photoURLCache.keys().next().value);
         }catch(e){if(e.name==='AbortError')return;batch.forEach(p=>document.querySelector('[data-photo="'+p.id+'"]')?.setAttribute('title',e.message));}
       }
@@ -1041,7 +1125,7 @@ function frontend(brandAssets) {
     if(open)executionDeadlineTimer=setTimeout(syncExecutionControls,Math.min(remaining+30,2147480000));
   }
   function reviewModal(reopen=false){modal(reopen?'Reopen submission':'Review store execution','<form id="'+(reopen?'reopen-form':'review-form')+'">'+(reopen?'':select('Review outcome','status',[['verified','Executed / Verified'],['needs_correction','Needs correction']]))+textarea(reopen?'Reason for reopening':'Review comment','comment','','maxlength="3000" '+(reopen?'required':''))+field((reopen?'New correction deadline':'Correction deadline (required if correcting after deadline)')+' · Philippine time','deadline','datetime-local','',reopen?'required':'')+'<button type="submit" class="btn btn-primary">'+(reopen?'Reopen for correction':'Save review')+'</button></form>');}
-  async function activity(){const rows=await api('/admin/activity?page='+state.page);shell(head('Activity log','Account decisions, store changes and execution history.')+'<div class="panel">'+(rows.length?'<div class="table-wrap"><table><thead><tr><th>Activity</th><th>By</th><th>When · Philippine time</th><th>Details</th></tr></thead><tbody>'+rows.map(x=>'<tr><td>'+esc(x.action.replace(/_/g,' '))+'</td><td>'+esc(x.name||'System')+'</td><td>'+esc(date(x.created_at))+'</td><td><small style="max-width:300px;overflow-wrap:anywhere">'+esc(JSON.stringify(x.detail))+'</small></td></tr>').join('')+'</tbody></table></div>':empty('No recorded activity','Administrative actions will appear here.'))+pager(state.page,rows.length===50?state.page*50+1:(state.page-1)*50+rows.length)+'</div>');setPagerLimits(state.page,rows.length===50?state.page*50+1:(state.page-1)*50+rows.length);}
+  async function activity(){const rows=await api('/admin/activity?page='+state.page);shell(head('Activity log','Account decisions, store changes and execution history.')+'<div class="panel">'+(rows.length?'<div class="table-wrap"><table class="cards"><thead><tr><th>Activity</th><th>By</th><th>When · Philippine time</th><th>Details</th></tr></thead><tbody>'+rows.map(x=>'<tr><td data-label="Activity">'+esc(x.action.replace(/_/g,' '))+'</td><td data-label="By">'+esc(x.name||'System')+'</td><td data-label="When">'+esc(date(x.created_at))+'</td><td data-label="Details"><small style="max-width:300px;overflow-wrap:anywhere">'+esc(JSON.stringify(x.detail))+'</small></td></tr>').join('')+'</tbody></table></div>':empty('No recorded activity','Administrative actions will appear here.'))+pager(state.page,rows.length===50?state.page*50+1:(state.page-1)*50+rows.length)+'</div>');setPagerLimits(state.page,rows.length===50?state.page*50+1:(state.page-1)*50+rows.length);}
   async function settings(){const h=await api('/health');shell(head('Setup & maintenance','Cloud connections, private storage and workspace housekeeping.')+'<div class="panel"><h2>Connection status</h2><div class="checklist">'+[['Neon PostgreSQL',h.databaseConfigured],['Cloudflare R2',h.storageConfigured],['Application origin',h.originConfigured],['Admin bootstrap configuration',h.adminConfigured]].map(([n,ok])=>'<span>'+n+' '+badge(ok?'approved':'pending',ok?'Configured':'Needs setup')+'</span>').join('')+'</div><p class="muted" style="font-size:12px">Configured means environment settings are present. An actual upload verifies the storage connection.</p></div><div class="panel"><h2>Store import format</h2><p class="muted" style="font-size:13px">CSV UTF-8 with the columns <strong>Area, Store ID, Store Name</strong>. Matching Store IDs update records. Omitted stores are preserved.</p>'+button('Import store list','import','btn-yellow','upload')+'</div><div class="panel"><h2>Upload housekeeping</h2><p class="muted" style="font-size:13px">Remove abandoned uploads older than 24 hours and expired sessions. Submitted photo history is preserved.</p>'+button('Run cleanup','cleanup')+'</div><div class="notice">Before launch: configure database backups and your photo retention policy. Email password resets and automated maintenance scheduling still need to be connected.</div>');}
   const toUTC = value => value?new Date(value+':00+08:00').toISOString():null;
   let compressionPromise;
@@ -1136,7 +1220,7 @@ function frontend(brandAssets) {
       const data=Object.fromEntries(new FormData(form));const storeIds=[...form.querySelectorAll('[name="storeIds"]:checked')].map(x=>x.value);
       if(form.id==='login'){await api('/auth/login',{method:'POST',body:data});await loadMe();if(location.hash==='#/dashboard')await render();else location.hash='#/dashboard';}
       else if(form.id==='register'){const receipt=await api('/auth/register',{method:'POST',body:{...data,storeIds}});state.registrationReceipt=receipt.email;location.hash='#/login';toast('Account requested for '+receipt.email+'. Please wait for admin approval.');}
-      else if(form.id==='store-form'){await api('/admin/stores'+(form.dataset.id?'/'+form.dataset.id:''),{method:form.dataset.id?'PATCH':'POST',body:{...data,active:form.elements.active?.checked??true}});closeModal();toast('Store saved.');await render();}
+      else if(form.id==='store-form'){await api('/admin/stores'+(form.dataset.id?'/'+form.dataset.id:''),{method:form.dataset.id?'PATCH':'POST',body:{...data,active:form.elements.active?.checked??true}});storeListCache=null;closeModal();toast('Store saved.');await render();}
       else if(form.id==='user-form'){await api('/admin/users/'+form.dataset.id,{method:'PATCH',body:{...data,storeIds}});closeModal();toast('Account access updated.');await render();}
       else if(form.id==='audit-form'){
         if(state.creatingAudit)return;
@@ -1188,7 +1272,7 @@ function frontend(brandAssets) {
         target.disabled=true;const restored=await api('/audits/'+value+'/restore',{method:'POST',body:{}});
         state.showDeletedRS=false;location.hash='#/audits/'+restored.id;toast('RS restored with its submissions and history.');
       }
-      else if(action==='confirm-import'){target.disabled=true;const r=await api('/admin/stores/import',{method:'POST',body:{csv:state.csv,digest:state.preview.digest}});closeModal();toast('Import complete: '+r.added+' added, '+r.updated+' updated.');await render();}
+      else if(action==='confirm-import'){target.disabled=true;const r=await api('/admin/stores/import',{method:'POST',body:{csv:state.csv,digest:state.preview.digest}});storeListCache=null;closeModal();toast('Import complete: '+r.added+' added, '+r.updated+' updated.');await render();}
       else if(action==='assign-stores'){modal('Assign additional stores','<form id="assign-form"><p class="muted" style="font-size:12px">Existing assignments and deadlines remain. Select stores to add.</p><div id="assign-picker"></div><button type="submit" class="btn btn-primary" style="margin-top:18px">Assign selected stores</button></form>');await mountStorePicker(document.getElementById('assign-picker'));}
       else if(action==='upload-memo')await showUpload('memo');
       else if(action==='upload-execution')await showUpload('execution');
@@ -1265,7 +1349,7 @@ function frontend(brandAssets) {
   window.addEventListener('hashchange',()=>{if(state.upload?.busy){toast('An upload is in progress.');return;}clearTimeout(searchTimer);closeModal();state.page=1;render();});
   window.addEventListener('beforeunload',event=>{if(state.upload?.busy){event.preventDefault();event.returnValue='';}});
   async function loadMe(){const me=await api('/me');state.user=me.user;state.stores=me.stores;state.storageConfigured=me.storageConfigured;}
-  async function init(){root.innerHTML='<div class="loading"><span class="spinner"></span>Opening PG RS Execution…</div>';try{state.health=await api('/health');if(state.health.databaseConfigured){try{await loadMe();}catch{state.user=null;}}await render();}catch(e){root.innerHTML='<div class="loading">'+esc(e.message)+'</div>';}if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});}
+  async function init(){root.innerHTML='<div class="loading"><span class="spinner"></span>Opening PG RS Execution…</div>';try{[state.health]=await Promise.all([api('/health'),loadMe().catch(()=>{state.user=null;})]);await render();}catch(e){root.innerHTML='<div class="loading">'+esc(e.message)+'</div>';}if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});}
   init();
 }
 
