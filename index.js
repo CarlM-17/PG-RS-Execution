@@ -1310,27 +1310,66 @@ function frontend(brandAssets) {
     const auditId=kind==='memo'?state.audit.audit.id:state.assignment.assignment.audit_id;
     modal(kind==='memo'?'Attach memo pictures':'Add execution photos','<p class="muted" style="font-size:13px">Photos are compressed on this device, previewed, then uploaded securely.</p><label class="checkbox"><input type="checkbox" id="detail-quality">Detail mode · up to 2400px / 2 MB per photo</label><div class="dropzone">'+icon('upload')+'<br><label class="btn btn-primary file-label">Choose pictures<input id="photo-files" type="file" accept="image/*" multiple hidden></label> <label class="btn file-label">Take a photo<input id="camera-file" type="file" accept="image/*" capture="environment" hidden></label><p>Standard mode: up to 1600px / 500 KB · aim for 200–300 KB</p></div><div id="upload-list" aria-live="polite"></div><div class="actions">'+button('Done','upload-done','btn-yellow')+'</div>');state.upload={kind,auditId,assignmentId:kind==='execution'?state.assignment.assignment.id:null,busy:false};
   }
-  function previewImage(file){return new Promise(resolve=>{const url=URL.createObjectURL(file);modal('Check photo clarity','<div class="upload-preview"><img src="'+url+'" alt="Compressed photo preview"><div><strong>'+esc(file.name)+'</strong><p class="muted" style="font-size:12px">'+Math.round(file.size/1024)+' KB · Open the photo to inspect details.</p></div></div><img src="'+url+'" class="full" style="max-height:45dvh;margin-bottom:18px" alt="Photo detail preview"><div class="actions"><button class="btn btn-yellow" id="accept-photo">Upload this photo</button><button class="btn" id="skip-photo">Skip photo</button></div>',true);const finish=value=>{URL.revokeObjectURL(url);closeModal();resolve(value);};document.getElementById('accept-photo').onclick=()=>finish(true);document.getElementById('skip-photo').onclick=()=>finish(false);document.querySelector('.modal .close').onclick=()=>finish(false);});}
+  function compressJob(job,detail){
+    if(job.filePromise)return job.filePromise;
+    job.filePromise=(async()=>{
+      const compressImage=await loadCompression();
+      job.file=await compressImage(job.original,{maxSizeMB:detail?1.8:.29,maxWidthOrHeight:detail?2400:1600,useWebWorker:true,maxIteration:detail?10:8,initialQuality:.8,fileType:'image/webp',preserveExif:false,libURL:location.origin+'/compression.js',onProgress:p=>{if(job.onProgress)job.onProgress(p);}});
+      return job.file;
+    })().catch(e=>{job.filePromise=null;throw e;});
+    return job.filePromise;
+  }
+  function prefetchSign(job,file,context,detail){
+    if(job.uploaded||job.signPromise)return;
+    if(job.signed&&job.signed.expires>Date.now())return;
+    job.signPromise=api('/photos/presign',{method:'POST',body:{...context,bytes:file.size,contentType:file.type,filename:job.original.name,detail}})
+      .then(s=>{s.expires=Date.now()+240000;job.signed=s;job.uploaded=false;job.signPromise=null;return s;})
+      .catch(()=>{job.signPromise=null;});
+  }
+  function prepareAndPreview(job,detail,context){
+    return new Promise((resolve,reject)=>{
+      const original=job.original,url0=URL.createObjectURL(job.file||original),done=!!job.file;
+      modal('Check photo clarity','<div class="upload-preview"><img id="pv-img" src="'+url0+'" alt="Photo preview"><div><strong>'+esc(original.name)+'</strong><p class="muted" style="font-size:12px" id="pv-meta">'+(done?Math.round(job.file.size/1024)+' KB · ready to upload':'Preparing photo on this device…')+'</p><div id="pv-compress"'+(done?' hidden':'')+' style="margin-top:8px"><progress id="pv-progress" max="100" value="0" style="width:100%"></progress><p class="muted" style="font-size:11px;margin-top:4px">Compressing… the Upload button turns on when this finishes.</p></div></div></div><img id="pv-full" src="'+url0+'" class="full" style="max-height:45dvh;margin-bottom:18px" alt="Photo detail preview"><div class="actions"><button class="btn btn-yellow" id="accept-photo"'+(done?'':' disabled aria-disabled="true"')+'>Upload this photo</button><button class="btn" id="skip-photo">Skip photo</button></div>',true);
+      let currentUrl=url0,settled=false;
+      const finish=value=>{if(settled)return;settled=true;job.onProgress=null;URL.revokeObjectURL(currentUrl);closeModal();resolve(value);};
+      document.getElementById('skip-photo').onclick=()=>finish('skip');
+      document.querySelector('.modal .close').onclick=()=>finish('skip');
+      document.getElementById('accept-photo').onclick=()=>finish('accept');
+      const onReady=file=>{
+        const u=URL.createObjectURL(file),img=document.getElementById('pv-img'),full=document.getElementById('pv-full');
+        if(img)img.src=u;if(full)full.src=u;URL.revokeObjectURL(currentUrl);currentUrl=u;
+        const meta=document.getElementById('pv-meta');if(meta)meta.textContent=Math.round(file.size/1024)+' KB · ready to upload';
+        const cmp=document.getElementById('pv-compress');if(cmp)cmp.hidden=true;
+        const accept=document.getElementById('accept-photo');if(accept){accept.disabled=false;accept.setAttribute('aria-disabled','false');accept.focus();}
+        prefetchSign(job,file,context,detail);
+      };
+      if(done){onReady(job.file);return;}
+      job.onProgress=p=>{const bar=document.getElementById('pv-progress');if(bar)bar.value=p;};
+      compressJob(job,detail).then(f=>{job.onProgress=null;if(!settled)onReady(f);},e=>{job.onProgress=null;if(!settled){settled=true;URL.revokeObjectURL(currentUrl);closeModal();reject(e);}});
+    });
+  }
   async function uploadFiles(files,retry=false){
     if(state.upload?.busy)return;
     const context={kind:state.upload.kind,auditId:state.upload.auditId,assignmentId:state.upload.assignmentId};
     const detail=retry?state.upload.detail:document.getElementById('detail-quality').checked;
     state.upload.detail=detail;state.upload.busy=true;
+    const jobs=retry?files:[...files].map(f=>({original:f}));
+    const uploadable=j=>j.original.type.startsWith('image/')&&j.original.size<=25*1024*1024;
     const failures=[];let completed=0;
-    for(const input of files){
-      const job=retry?input:{original:input};const original=job.original;
+    for(let i=0;i<jobs.length;i++){
+      const job=jobs[i],original=job.original;
       try{
         if(!original.type.startsWith('image/'))throw new Error('Choose an image file.');
         if(original.size>25*1024*1024)throw new Error('Original photos must be smaller than 25 MB.');
-        if(!job.file){
-          toast('Compressing '+original.name+'…');
-          const compressImage=await loadCompression();
-          job.file=await compressImage(original,{maxSizeMB:detail?1.8:.29,maxWidthOrHeight:detail?2400:1600,useWebWorker:true,initialQuality:.8,fileType:'image/webp',preserveExif:false,libURL:location.origin+'/compression.js'});
+        if(!job.approved){
+          const next=jobs[i+1];if(next&&!next.file&&uploadable(next))compressJob(next,detail).catch(()=>{});
+          if(await prepareAndPreview(job,detail,context)!=='accept')continue;
+          job.approved=true;
         }
         const file=job.file;
-        if(!job.approved){if(!await previewImage(file))continue;job.approved=true;}
         modal('Uploading photo','<p>'+esc(original.name)+'</p><progress id="upload-progress" max="100" value="0" style="width:100%"></progress><p class="muted" style="font-size:12px" id="upload-stage">Uploading directly to private storage…</p>');
         document.querySelector('.modal .close').disabled=true;
+        if(job.signPromise)await job.signPromise.catch(()=>{});
         if(!job.signed||(!job.uploaded&&job.signed.expires<Date.now())){
           job.signed=await api('/photos/presign',{method:'POST',body:{...context,bytes:file.size,contentType:file.type,filename:original.name,detail}});
           job.signed.expires=Date.now()+240000;job.uploaded=false;
