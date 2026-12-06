@@ -96,6 +96,15 @@ CREATE TABLE IF NOT EXISTS sessions (
  csrf text NOT NULL, expires_at timestamptz NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
 CREATE TABLE IF NOT EXISTS rate_limits (key text PRIMARY KEY, attempts integer NOT NULL, expires_at timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS categories (
+ id uuid PRIMARY KEY, name text NOT NULL, name_key text NOT NULL UNIQUE,
+ created_at timestamptz NOT NULL DEFAULT now(), created_by uuid REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS departments (
+ id uuid PRIMARY KEY, category_id uuid NOT NULL REFERENCES categories(id), name text NOT NULL, name_key text NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT now(), created_by uuid REFERENCES users(id), UNIQUE(category_id,name_key));
+CREATE TABLE IF NOT EXISTS subdepartments (
+ id uuid PRIMARY KEY, department_id uuid NOT NULL REFERENCES departments(id), name text NOT NULL, name_key text NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT now(), created_by uuid REFERENCES users(id), UNIQUE(department_id,name_key));
 CREATE TABLE IF NOT EXISTS audits (
  id uuid PRIMARY KEY, title text NOT NULL, instructions text NOT NULL, deadline timestamptz NOT NULL,
  created_by uuid NOT NULL REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now());
@@ -107,7 +116,10 @@ ALTER TABLE audits
  ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES users(id),
  ADD COLUMN IF NOT EXISTS creation_key uuid,
  ADD COLUMN IF NOT EXISTS creation_payload text,
- ADD COLUMN IF NOT EXISTS content_hash text;
+ ADD COLUMN IF NOT EXISTS content_hash text,
+ ADD COLUMN IF NOT EXISTS category_id uuid REFERENCES categories(id),
+ ADD COLUMN IF NOT EXISTS department_id uuid REFERENCES departments(id),
+ ADD COLUMN IF NOT EXISTS subdepartment_id uuid REFERENCES subdepartments(id);
 CREATE UNIQUE INDEX IF NOT EXISTS audits_creation_key ON audits(creation_key) WHERE creation_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS audits_live_content ON audits(content_hash) WHERE deleted_at IS NULL AND content_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS audits_live_deadline ON audits(deadline) WHERE deleted_at IS NULL;
@@ -141,7 +153,7 @@ CREATE INDEX IF NOT EXISTS activity_created ON activity(created_at DESC);
 `;
 // Persist the schema version so each new Vercel instance only checks readiness,
 // instead of rerunning every CREATE TABLE/INDEX and taking the migration lock.
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 let initPromise;
 async function schemaReady(db = pool) {
   try {
@@ -232,14 +244,14 @@ async function accessAudit(user, auditId, db = pool, lock = false) {
 }
 function auditContentHash(audit,storeIds){
   const normalized=value=>value.trim().replace(/\s+/g,' ');
-  return hash(JSON.stringify({title:normalized(audit.title).toLowerCase(),instructions:normalized(audit.instructions),deadline:new Date(audit.deadline).toISOString(),stores:[...storeIds].sort()}));
+  return hash(JSON.stringify({title:normalized(audit.title).toLowerCase(),instructions:normalized(audit.instructions),deadline:new Date(audit.deadline).toISOString(),category:audit.category_id||null,department:audit.department_id||null,subdepartment:audit.subdepartment_id||null,stores:[...storeIds].sort()}));
 }
 async function auditStoreIds(auditId,db){return (await q('SELECT store_id FROM assignments WHERE audit_id=$1 ORDER BY store_id',[auditId],db)).rows.map(row=>row.store_id);}
 async function rejectDuplicateAudit(audit,stores,db,excludeId=null){
   const contentHash=auditContentHash(audit,stores);
   // Legacy records may not yet have a content hash. Compare those without
   // altering or deleting any existing RS, including pre-update duplicates.
-  const candidates=await q(`SELECT r.id,r.title,r.instructions,r.deadline,
+  const candidates=await q(`SELECT r.id,r.title,r.instructions,r.deadline,r.category_id,r.department_id,r.subdepartment_id,
     ARRAY(SELECT a.store_id::text FROM assignments a WHERE a.audit_id=r.id ORDER BY a.store_id::text) AS stores
     FROM audits r WHERE r.deleted_at IS NULL AND ($1::uuid IS NULL OR r.id<>$1)
       AND r.deadline=$2 AND (r.content_hash=$3 OR r.content_hash IS NULL)`,[excludeId,audit.deadline,contentHash],db);
@@ -266,6 +278,61 @@ function parseStores(csv) {
   });
   if (errors.length) fail(400, errors.slice(0, 8).join('\n'));
   return stores;
+}
+// Category -> Department -> Sub-department taxonomy. name_key is the normalized
+// (trimmed, collapsed, lower-cased) form used for uniqueness; name is displayed.
+const normalizeName=value=>value.trim().replace(/\s+/g,' ').toLowerCase();
+async function resolveTaxonomy(categoryId,departmentId,subdepartmentId,db=pool){
+  const r=await q(`SELECT c.id AS category_id,d.id AS department_id,sd.id AS subdepartment_id,c.name AS category,d.name AS department,sd.name AS subdepartment
+    FROM subdepartments sd JOIN departments d ON d.id=sd.department_id JOIN categories c ON c.id=d.category_id
+    WHERE sd.id=$1 AND d.id=$2 AND c.id=$3`,[subdepartmentId,departmentId,categoryId],db);
+  if(!r.rowCount) fail(400,'Choose a valid Category, Department and Sub-department.');
+  return r.rows[0];
+}
+async function taxonomyTree(db=pool){
+  const [cats,deps,subs]=await Promise.all([
+    q('SELECT id,name FROM categories ORDER BY name',[],db),
+    q('SELECT id,category_id,name FROM departments ORDER BY name',[],db),
+    q('SELECT id,department_id,name FROM subdepartments ORDER BY name',[],db)]);
+  const subByDep=new Map();
+  for(const s of subs.rows){ if(!subByDep.has(s.department_id))subByDep.set(s.department_id,[]); subByDep.get(s.department_id).push({id:s.id,name:s.name}); }
+  const depByCat=new Map();
+  for(const d of deps.rows){ if(!depByCat.has(d.category_id))depByCat.set(d.category_id,[]); depByCat.get(d.category_id).push({id:d.id,name:d.name,subdepartments:subByDep.get(d.id)||[]}); }
+  return {categories:cats.rows.map(c=>({id:c.id,name:c.name,departments:depByCat.get(c.id)||[]}))};
+}
+function parseTaxonomyCSV(csv){
+  if(typeof csv!=='string'||Buffer.byteLength(csv)>1024*1024) fail(400,'Use a CSV file smaller than 1 MB.');
+  let rows;
+  try{ rows=parseCSV(csv,{bom:true,skip_empty_lines:true,trim:true,max_record_size:2000}); }
+  catch{ fail(400,'CSV could not be read. Check quoting and use comma-separated UTF-8 CSV.'); }
+  if(!rows.length||rows[0].length<3||rows[0].slice(0,3).map(x=>normalizeName(x)).join('|')!=='category|department name|sub-department name') fail(400,'Required columns, in order: Category, Department Name, Sub-Department Name.');
+  if(rows.length<2||rows.length>5001) fail(400,'Import between 1 and 5,000 rows per file.');
+  const errors=[],seen=new Set(),out=[];
+  rows.slice(1).forEach((row,i)=>{
+    const category=(row[0]||'').trim(),department=(row[1]||'').trim(),subdepartment=(row[2]||'').trim();
+    if(!category||!department||!subdepartment) errors.push('Row '+(i+2)+': Category, Department and Sub-Department are all required.');
+    else if(category.length>120||department.length>120||subdepartment.length>120) errors.push('Row '+(i+2)+': each name must be 120 characters or fewer.');
+    else if(/[\x00-\x1f]/.test(category+department+subdepartment)) errors.push('Row '+(i+2)+': invalid control character.');
+    else{ const k=normalizeName(category)+'|'+normalizeName(department)+'|'+normalizeName(subdepartment); if(!seen.has(k)){ seen.add(k); out.push({category,department,subdepartment}); } }
+  });
+  if(errors.length) fail(400,errors.slice(0,8).join('\n'));
+  return out;
+}
+async function importTaxonomy(rows,db,userId){
+  await q('SELECT pg_advisory_xact_lock(731285916)',[],db);
+  const catMap=new Map();
+  const uniqueCats=[...new Map(rows.map(r=>[normalizeName(r.category),r.category])).entries()].map(([key,name])=>({key,name}));
+  await q(`INSERT INTO categories(id,name,name_key) SELECT gen_random_uuid(),v->>'name',v->>'key' FROM jsonb_array_elements($1::jsonb) v ON CONFLICT(name_key) DO NOTHING`,[JSON.stringify(uniqueCats)],db);
+  (await q('SELECT id,name_key FROM categories WHERE name_key=ANY($1::text[])',[uniqueCats.map(c=>c.key)],db)).rows.forEach(r=>catMap.set(r.name_key,r.id));
+  const depMap=new Map();
+  const uniqueDeps=[...new Map(rows.map(r=>{const ck=normalizeName(r.category),dk=normalizeName(r.department);return [catMap.get(ck)+'|'+dk,{categoryId:catMap.get(ck),key:dk,name:r.department}];})).values()];
+  await q(`INSERT INTO departments(id,category_id,name,name_key) SELECT gen_random_uuid(),(v->>'categoryId')::uuid,v->>'name',v->>'key' FROM jsonb_array_elements($1::jsonb) v ON CONFLICT(category_id,name_key) DO NOTHING`,[JSON.stringify(uniqueDeps)],db);
+  (await q('SELECT id,category_id,name_key FROM departments WHERE category_id=ANY($1::uuid[])',[[...new Set(uniqueDeps.map(d=>d.categoryId))]],db)).rows.forEach(r=>depMap.set(r.category_id+'|'+r.name_key,r.id));
+  const uniqueSubs=[...new Map(rows.map(r=>{const depId=depMap.get(catMap.get(normalizeName(r.category))+'|'+normalizeName(r.department)),sk=normalizeName(r.subdepartment);return [depId+'|'+sk,{departmentId:depId,key:sk,name:r.subdepartment}];})).values()];
+  await q(`INSERT INTO subdepartments(id,department_id,name,name_key) SELECT gen_random_uuid(),(v->>'departmentId')::uuid,v->>'name',v->>'key' FROM jsonb_array_elements($1::jsonb) v ON CONFLICT(department_id,name_key) DO NOTHING`,[JSON.stringify(uniqueSubs)],db);
+  const result={categories:uniqueCats.length,departments:uniqueDeps.length,subdepartments:uniqueSubs.length};
+  await log(db,userId,'taxonomy_imported',null,result);
+  return result;
 }
 
 app.get('/api/health', (req, res) => res.json({ app: config.name, databaseConfigured: !!pool, storageConfigured: storageReady,
@@ -447,6 +514,45 @@ app.get('/api/admin/activity', async (req,res) => {
   res.json((await q('SELECT a.*,u.name FROM activity a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.created_at DESC LIMIT 50 OFFSET $1',[(page(req)-1)*50])).rows);
 });
 
+// Category / Department / Sub-department taxonomy for retail standards.
+app.get('/api/taxonomy', async (req,res)=>{ res.json(await taxonomyTree()); });
+app.post('/api/taxonomy/categories', async (req,res)=>{
+  requireAudit(req);
+  const name=str(req.body.name,120); if(!name) fail(400,'Enter a category name.');
+  const r=await q('INSERT INTO categories(id,name,name_key,created_by) VALUES($1,$2,$3,$4) ON CONFLICT(name_key) DO UPDATE SET name=categories.name RETURNING id,name',[uuid(),name,normalizeName(name),req.user.id]);
+  await log(pool,req.user.id,'category_added',r.rows[0].id,{name});
+  res.status(201).json(r.rows[0]);
+});
+app.post('/api/taxonomy/departments', async (req,res)=>{
+  requireAudit(req);
+  const categoryId=id(req.body.categoryId),name=str(req.body.name,120); if(!name) fail(400,'Enter a department name.');
+  if(!(await q('SELECT 1 FROM categories WHERE id=$1',[categoryId])).rowCount) fail(400,'Choose a valid category.');
+  const r=await q('INSERT INTO departments(id,category_id,name,name_key,created_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT(category_id,name_key) DO UPDATE SET name=departments.name RETURNING id,category_id,name',[uuid(),categoryId,name,normalizeName(name),req.user.id]);
+  await log(pool,req.user.id,'department_added',r.rows[0].id,{name,categoryId});
+  res.status(201).json(r.rows[0]);
+});
+app.post('/api/taxonomy/subdepartments', async (req,res)=>{
+  requireAudit(req);
+  const departmentId=id(req.body.departmentId),name=str(req.body.name,120); if(!name) fail(400,'Enter a sub-department name.');
+  if(!(await q('SELECT 1 FROM departments WHERE id=$1',[departmentId])).rowCount) fail(400,'Choose a valid department.');
+  const r=await q('INSERT INTO subdepartments(id,department_id,name,name_key,created_by) VALUES($1,$2,$3,$4,$5) ON CONFLICT(department_id,name_key) DO UPDATE SET name=subdepartments.name RETURNING id,department_id,name',[uuid(),departmentId,name,normalizeName(name),req.user.id]);
+  await log(pool,req.user.id,'subdepartment_added',r.rows[0].id,{name,departmentId});
+  res.status(201).json(r.rows[0]);
+});
+app.post('/api/taxonomy/import-preview', async (req,res)=>{
+  requireAudit(req);
+  const rows=parseTaxonomyCSV(req.body.csv);
+  const cats=new Set(rows.map(r=>normalizeName(r.category)));
+  const deps=new Set(rows.map(r=>normalizeName(r.category)+'|'+normalizeName(r.department)));
+  res.json({rows:rows.slice(0,200),total:rows.length,categories:cats.size,departments:deps.size,subdepartments:rows.length,digest:hash(req.body.csv)});
+});
+app.post('/api/taxonomy/import', async (req,res)=>{
+  requireAudit(req);
+  const rows=parseTaxonomyCSV(req.body.csv);
+  if(req.body.digest!==hash(req.body.csv)) fail(400,'Preview this file again before importing.');
+  res.json(await transaction(db=>importTaxonomy(rows,db,req.user.id)));
+});
+
 // Retail Standard tasks and each store's shared execution workspace.
 app.get('/api/dashboard', async (req,res) => {
   const scope = isAudit(req.user) ? 'TRUE' : 'a.store_id IN (SELECT store_id FROM user_stores WHERE user_id=$1)';
@@ -461,22 +567,24 @@ app.get('/api/audits', async (req,res) => {
   const deleted=req.query.deleted==='1';
   if(deleted)requireAuditEditor(req);
   const scoped = !isAudit(req.user), params = scoped ? [req.user.id,(page(req)-1)*12] : [(page(req)-1)*12];
-  const r = await q(`SELECT r.*,u.name AS creator,count(a.id)::int AS store_count,
+  const r = await q(`SELECT r.*,u.name AS creator,c.name AS category,d.name AS department,sd.name AS subdepartment,count(a.id)::int AS store_count,
     count(a.id) FILTER(WHERE a.status='verified')::int AS verified_count,
     count(a.id) FILTER(WHERE a.status='pending_review')::int AS pending_count,
     count(*) OVER()::int AS total FROM audits r JOIN users u ON u.id=r.created_by
+    LEFT JOIN categories c ON c.id=r.category_id LEFT JOIN departments d ON d.id=r.department_id LEFT JOIN subdepartments sd ON sd.id=r.subdepartment_id
     JOIN assignments a ON a.audit_id=r.id ${scoped ? 'JOIN user_stores us ON us.store_id=a.store_id AND us.user_id=$1' : ''}
-    WHERE r.deleted_at ${deleted?'IS NOT NULL':'IS NULL'} GROUP BY r.id,u.name ORDER BY r.created_at DESC LIMIT 12 OFFSET $${params.length}`,params);
+    WHERE r.deleted_at ${deleted?'IS NOT NULL':'IS NULL'} GROUP BY r.id,u.name,c.name,d.name,sd.name ORDER BY r.created_at DESC LIMIT 12 OFFSET $${params.length}`,params);
   res.json({items:r.rows,page:page(req),total:r.rows[0]?.total||0});
 });
 app.post('/api/audits', async (req,res) => {
   requireAudit(req);
   const title=str(req.body.title,150),instructions=str(req.body.instructions,12000),deadline=new Date(req.body.deadline);
   if(!title||!instructions||!Number.isFinite(deadline.getTime()))fail(400,'Provide a title, instructions and a valid deadline.');
+  const categoryId=id(req.body.categoryId),departmentId=id(req.body.departmentId),subdepartmentId=id(req.body.subdepartmentId);
   const allStores=req.body.allStores===true;
   const targetIds=allStores?[]:[...new Set(Array.isArray(req.body.storeIds)?req.body.storeIds.map(id):[])].sort();
   const requestId=req.body.requestId?id(req.body.requestId):uuid();
-  const payloadHash=hash(JSON.stringify({title,instructions,deadline:deadline.toISOString(),allStores,stores:targetIds}));
+  const payloadHash=hash(JSON.stringify({title,instructions,deadline:deadline.toISOString(),categoryId,departmentId,subdepartmentId,allStores,stores:targetIds}));
   const result=await transaction(async db=>{
     await q('SELECT pg_advisory_xact_lock(731285915)',[],db);
     const existing=(await q('SELECT id,created_by,creation_payload,deleted_at FROM audits WHERE creation_key=$1',[requestId],db)).rows[0];
@@ -489,9 +597,10 @@ app.post('/api/audits', async (req,res) => {
     const stores=(await q(allStores?'SELECT id FROM stores WHERE active':'SELECT id FROM stores WHERE active AND id=ANY($1::uuid[])',allStores?[]:[targetIds],db)).rows;
     if(!stores.length)fail(400,'Assign at least one active store.');
     if(!allStores&&stores.length!==targetIds.length)fail(400,'A selected store is inactive or no longer available.');
-    const contentHash=await rejectDuplicateAudit({title,instructions,deadline},stores.map(store=>store.id),db);
+    await resolveTaxonomy(categoryId,departmentId,subdepartmentId,db);
+    const contentHash=await rejectDuplicateAudit({title,instructions,deadline,category_id:categoryId,department_id:departmentId,subdepartment_id:subdepartmentId},stores.map(store=>store.id),db);
     const auditId=uuid();
-    await q('INSERT INTO audits(id,title,instructions,deadline,created_by,creation_key,creation_payload,content_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[auditId,title,instructions,deadline,req.user.id,requestId,payloadHash,contentHash],db);
+    await q('INSERT INTO audits(id,title,instructions,deadline,created_by,creation_key,creation_payload,content_hash,category_id,department_id,subdepartment_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[auditId,title,instructions,deadline,req.user.id,requestId,payloadHash,contentHash,categoryId,departmentId,subdepartmentId],db);
     await q(`INSERT INTO assignments(id,audit_id,store_id) SELECT (v->>'id')::uuid,$1,(v->>'store')::uuid FROM jsonb_array_elements($2::jsonb) v`,[auditId,JSON.stringify(stores.map(store=>({id:uuid(),store:store.id})))],db);
     await log(db,req.user.id,'rs_created',auditId,{title,stores:stores.length,deadline});
     return{id:auditId,replayed:false};
@@ -502,21 +611,24 @@ app.patch('/api/audits/:id',async(req,res)=>{
   requireAuditEditor(req);
   const title=str(req.body.title,150),instructions=str(req.body.instructions,12000),deadline=new Date(req.body.deadline);
   if(!title||!instructions||!Number.isFinite(deadline.getTime()))fail(400,'Provide a title, instructions and a valid deadline.');
+  const categoryId=id(req.body.categoryId),departmentId=id(req.body.departmentId),subdepartmentId=id(req.body.subdepartmentId);
   const removeMemoIds=[...new Set(Array.isArray(req.body.removeMemoIds)?req.body.removeMemoIds.map(id):[])];
   const result=await transaction(async db=>{
     await q('SELECT pg_advisory_xact_lock(731285915)',[],db);
     const audit=await accessAudit(req.user,req.params.id,db,true);
     if(Number(req.body.version)!==audit.version)fail(409,'This RS changed while you were editing. Refresh and review the latest version before saving.');
     if(deadline.getTime()!==new Date(audit.deadline).getTime()&&deadline<=new Date())fail(400,'A changed deadline must be in the future.');
+    await resolveTaxonomy(categoryId,departmentId,subdepartmentId,db);
     const storeIds=await auditStoreIds(audit.id,db);
-    const contentHash=auditContentHash({title,instructions,deadline},storeIds)===auditContentHash(audit,storeIds)?audit.content_hash:
-      await rejectDuplicateAudit({title,instructions,deadline},storeIds,db,audit.id);
+    const edited={title,instructions,deadline,category_id:categoryId,department_id:departmentId,subdepartment_id:subdepartmentId};
+    const contentHash=auditContentHash(edited,storeIds)===auditContentHash(audit,storeIds)?audit.content_hash:
+      await rejectDuplicateAudit(edited,storeIds,db,audit.id);
     if(removeMemoIds.length){
       const memos=await q("SELECT id FROM photos WHERE audit_id=$1 AND kind='memo' AND state='ready' AND NOT removed AND id=ANY($2::uuid[])",[audit.id,removeMemoIds],db);
       if(memos.rowCount!==removeMemoIds.length)fail(409,'A selected memo is no longer available. Refresh the RS before editing its attachments.');
       await q('UPDATE photos SET removed=true WHERE id=ANY($1::uuid[])',[removeMemoIds],db);
     }
-    await q('UPDATE audits SET title=$1,instructions=$2,deadline=$3,updated_at=now(),updated_by=$4,version=version+1,content_hash=$5 WHERE id=$6',[title,instructions,deadline,req.user.id,contentHash,audit.id],db);
+    await q('UPDATE audits SET title=$1,instructions=$2,deadline=$3,updated_at=now(),updated_by=$4,version=version+1,content_hash=$5,category_id=$6,department_id=$7,subdepartment_id=$8 WHERE id=$9',[title,instructions,deadline,req.user.id,contentHash,categoryId,departmentId,subdepartmentId,audit.id],db);
     await log(db,req.user.id,'rs_updated',audit.id,{before:{title:audit.title,instructions:audit.instructions,deadline:audit.deadline,version:audit.version},after:{title,instructions,deadline,version:audit.version+1},removedMemoIds:removeMemoIds});
     return{id:audit.id,version:audit.version+1};
   });res.json(result);
@@ -553,6 +665,7 @@ app.get('/api/audits/:id', async (req,res) => {
     ${isAudit(req.user)?'':'AND a.store_id IN (SELECT store_id FROM user_stores WHERE user_id=$2)'} ORDER BY s.area,s.code LIMIT 50 OFFSET $${params.length}`,params),
     q("SELECT id,filename FROM photos WHERE audit_id=$1 AND kind='memo' AND state='ready' AND NOT removed ORDER BY created_at",[audit.id])]);
   const assignments=assignmentResult.rows,photos=photoResult.rows;
+  Object.assign(audit,(await q('SELECT c.name AS category,d.name AS department,sd.name AS subdepartment FROM audits r LEFT JOIN categories c ON c.id=r.category_id LEFT JOIN departments d ON d.id=r.department_id LEFT JOIN subdepartments sd ON sd.id=r.subdepartment_id WHERE r.id=$1',[audit.id])).rows[0]);
   res.json({audit,assignments,photos,page:page(req),total:assignments[0]?.total||0});
 });
 app.post('/api/audits/:id/assign', async (req,res) => {
@@ -855,6 +968,8 @@ table.cards td.cell-action{padding:12px 0 4px;text-align:center}
 table.cards td.cell-action::before{display:none}
 table.cards td.cell-action .btn{width:100%}
 }
+.task-taxon{font-size:10px;font-weight:650;letter-spacing:.3px;color:#6e7f94;text-transform:uppercase;margin:-4px 0 2px}
+.tax-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.tax-row input,.tax-row select{flex:1;min-width:150px}.tax-cat{padding:11px 0;border-bottom:1px solid var(--line)}.tax-cat:last-child{border-bottom:0}.tax-cat ul{margin:6px 0 0;padding-left:18px;font-size:12px;color:#53647c}.tax-cat li{margin:4px 0}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 `;
 
@@ -863,7 +978,7 @@ function frontend(brandAssets) {
   const root = document.getElementById('app');
   const brandIconURL=brandAssets.icon;
   const appLogo=(className='brand-icon')=>'<img class="'+className+'" src="'+brandIconURL+'" alt="" width="44" height="44" decoding="async">';
-  const state = { user:null, health:null, stores:[], storageConfigured:false, csv:null, preview:null, route:'', page:1, renderGeneration:0 };
+  const state = { user:null, health:null, stores:[], storageConfigured:false, csv:null, preview:null, taxonomy:null, route:'', page:1, renderGeneration:0 };
   let navigationController;
   const photoURLCache=new Map();
   const displayDate=new Intl.DateTimeFormat('en-PH',{timeZone:'Asia/Manila',month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'});
@@ -892,6 +1007,7 @@ function frontend(brandAssets) {
     back:'<path d="M19 12H5m5-5-5 5 5 5"/>',
     menu:'<path d="M4 6h16M4 12h16M4 18h16"/>',
     settings:'<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
+    layers:'<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/>',
   };
   const icon = name => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(icons[name]||icons.clipboard)+'</svg>';
   const esc = value => String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -929,6 +1045,7 @@ function frontend(brandAssets) {
   function shell(content) {
     if(!state.user){authPage();return;}
     const nav=[['dashboard','grid','Overview'],['audits','clipboard',auditor()?'Retail standards':'My retail standards']];
+    if(auditor()) nav.push(['categories','layers','Categories']);
     if(admin()) nav.push(['stores','store','Store directory'],['users','users','Account approvals'],['activity','clock','Activity log'],['settings','settings','Setup & maintenance']);
     const active=state.route.split('/')[0]||'dashboard';
     const main=document.getElementById('main');
@@ -991,7 +1108,7 @@ function frontend(brandAssets) {
     return '<div class="grid">'+items.map(t=>{
       const pct=Math.round(t.verified_count/Math.max(1,t.store_count)*100),complete=t.verified_count===t.store_count,past=new Date(t.deadline)<new Date();
       const deleted=!!t.deleted_at,status=deleted?'deleted':complete?'verified':past?'overdue':'pending_review';
-      return '<article class="task"><div class="task-top"><span class="task-symbol">'+icon('clipboard')+'</span>'+badge(status,deleted?'Deleted':complete?'Completed':past?'Past original deadline':'In progress')+'</div><div class="task-body"><h3>'+esc(t.title)+'</h3><p class="desc">'+esc(t.instructions)+'</p><div class="task-deadline">'+icon('clock')+'<span><strong>EXECUTION DEADLINE</strong>'+esc(date(t.deadline))+'</span></div><div class="task-progress-wrap"><div class="task-progress-label"><span>'+t.verified_count+' of '+t.store_count+' stores verified</span><strong>'+pct+'%</strong></div><div class="progress" role="progressbar" aria-label="Verified store executions" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100"><span style="width:'+pct+'%;'+(complete?'background:#2e8b63':'')+'"></span></div></div></div><div class="taskfoot"><span class="muted">'+esc(t.pending_count?t.pending_count+' awaiting review':t.creator)+'</span>'+(deleted?button('Restore RS','restore-audit:'+t.id,'btn-small'): '<a href="#/audits/'+t.id+'">View standard '+icon('arrow')+'</a>')+'</div></article>';
+      return '<article class="task"><div class="task-top"><span class="task-symbol">'+icon('clipboard')+'</span>'+badge(status,deleted?'Deleted':complete?'Completed':past?'Past original deadline':'In progress')+'</div><div class="task-body"><h3>'+esc(t.title)+'</h3>'+(t.category?'<div class="task-taxon">'+esc(t.category)+' · '+esc(t.department)+' · '+esc(t.subdepartment)+'</div>':'')+'<p class="desc">'+esc(t.instructions)+'</p><div class="task-deadline">'+icon('clock')+'<span><strong>EXECUTION DEADLINE</strong>'+esc(date(t.deadline))+'<br><strong style="margin-top:7px">POSTED</strong>'+esc(date(t.created_at))+'</span></div><div class="task-progress-wrap"><div class="task-progress-label"><span>'+t.verified_count+' of '+t.store_count+' stores verified</span><strong>'+pct+'%</strong></div><div class="progress" role="progressbar" aria-label="Verified store executions" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100"><span style="width:'+pct+'%;'+(complete?'background:#2e8b63':'')+'"></span></div></div></div><div class="taskfoot"><span class="muted">'+esc(t.pending_count?t.pending_count+' awaiting review':t.creator)+'</span>'+(deleted?button('Restore RS','restore-audit:'+t.id,'btn-small'): '<a href="#/audits/'+t.id+'">View standard '+icon('arrow')+'</a>')+'</div></article>';
     }).join('')+'</div>';
   }
   async function audits(){
@@ -1044,14 +1161,63 @@ function frontend(brandAssets) {
       '<div class="panel"><div class="panelhead"><h2>Team access</h2></div><div class="actions" id="account-filters" style="margin-bottom:18px">'+accountFilters(result.counts)+'</div><div class="toolbar"><input class="search" id="account-search" aria-label="Search accounts" placeholder="Search name or email address" value="'+esc(state.userSearch||'')+'"><span class="muted" id="account-summary" style="font-size:12px;align-self:center">'+summary+'</span></div><div id="account-results">'+accountResults(result)+'</div></div>');setPagerLimits(state.page,result.total);
   }
   async function userModal(userId){const u=state.userRows.find(u=>u.id===userId);modal('Review account access','<form id="user-form" data-id="'+u.id+'"><p><strong>'+esc(u.name)+'</strong><br><small>'+esc(u.email)+'</small></p>'+select('Approved position','role',['Store Manager','Store Officer','Area Manager','RS Audit','Regional Manager'],u.role)+select('Account status','status',[['pending','Awaiting approval'],['approved','Approved'],['rejected','Rejected / access suspended']],u.status)+'<div class="field"><label>Assigned stores</label><div id="user-store-picker"><span class="spinner"></span>Loading stores…</div><small>Store Managers and Store Officers: one store. Area Managers: multiple stores. RS Audit and Regional Manager: access across all stores.</small></div><button class="btn btn-primary" type="submit">Save access</button></form>');await mountStorePicker(document.getElementById('user-store-picker'),u.stores.map(s=>s.id));}
+  async function loadTaxonomy(force){ if(!force&&state.taxonomy)return state.taxonomy; state.taxonomy=await api('/taxonomy'); return state.taxonomy; }
+  function taxonOptions(items,current,placeholder){ return '<option value="">'+esc(placeholder)+'</option>'+items.map(i=>'<option value="'+i.id+'"'+(i.id===current?' selected':'')+'>'+esc(i.name)+'</option>').join(''); }
+  function taxonomySelects(prefix,sel){
+    sel=sel||{};
+    const cats=(state.taxonomy&&state.taxonomy.categories)||[];
+    const cat=cats.find(c=>c.id===sel.categoryId), deps=cat?cat.departments:[];
+    const dep=deps.find(d=>d.id===sel.departmentId), subs=dep?dep.subdepartments:[];
+    const sl=(label,level,name,items,current,disabled,placeholder)=>'<div class="field"><label for="'+prefix+'-'+level+'">'+label+'</label><select id="'+prefix+'-'+level+'" name="'+name+'" data-taxon="'+level+'" data-taxon-prefix="'+prefix+'" required'+(disabled?' disabled':'')+'>'+taxonOptions(items,current||'',placeholder)+'</select></div>';
+    return '<div class="field-row">'+sl('Category','category','categoryId',cats,sel.categoryId,false,'Select a category')+sl('Department','department','departmentId',deps,sel.departmentId,!cat,cat?'Select a department':'Select a category first')+'</div>'+sl('Sub-department','subdepartment','subdepartmentId',subs,sel.subdepartmentId,!dep,dep?'Select a sub-department':'Select a department first');
+  }
+  function onTaxonomyCascade(selectEl){
+    const prefix=selectEl.dataset.taxonPrefix,level=selectEl.dataset.taxon,scope=selectEl.form||document;
+    const catSel=scope.querySelector('#'+prefix+'-category'),depSel=scope.querySelector('#'+prefix+'-department'),subSel=scope.querySelector('#'+prefix+'-subdepartment');
+    const cats=(state.taxonomy&&state.taxonomy.categories)||[];
+    if(level==='category'&&depSel){
+      const cat=cats.find(c=>c.id===catSel.value);
+      depSel.innerHTML=taxonOptions(cat?cat.departments:[],'',cat?'Select a department':'Select a category first');depSel.disabled=!cat;
+      if(subSel){subSel.innerHTML=taxonOptions([],'','Select a department first');subSel.disabled=true;}
+    } else if(level==='department'&&subSel){
+      const cat=cats.find(c=>c.id===catSel.value),dep=cat&&cat.departments.find(d=>d.id===depSel.value);
+      subSel.innerHTML=taxonOptions(dep?dep.subdepartments:[],'',dep?'Select a sub-department':'Select a department first');subSel.disabled=!dep;
+    }
+  }
+  async function categoriesPage(){
+    await loadTaxonomy(true);
+    const cats=state.taxonomy.categories;
+    const catOpts='<option value="">Select a category</option>'+cats.map(c=>'<option value="'+c.id+'">'+esc(c.name)+'</option>').join('');
+    const tree=cats.length?cats.map(c=>'<div class="tax-cat"><strong>'+esc(c.name)+'</strong>'+(c.departments.length?'<ul>'+c.departments.map(d=>'<li>'+esc(d.name)+(d.subdepartments.length?' — <small>'+d.subdepartments.map(s=>esc(s.name)).join(', ')+'</small>':' <small class="muted">no sub-departments</small>')+'</li>').join('')+'</ul>':'<p class="muted" style="font-size:12px;margin:6px 0 0">No departments yet.</p>')+'</div>').join(''):empty('No categories yet','Add a category below, or import a CSV with Category, Department Name and Sub-Department Name.');
+    shell(head('Categories','Manage the Category → Department → Sub-department list used when creating retail standards.',button('Import CSV','taxonomy-import','btn-yellow','upload'))+
+      '<div class="panel"><h2>Add entries</h2><p class="muted" style="font-size:12px;margin-bottom:16px">Regional Manager and RS Audit can add entries. Departments belong to a category; sub-departments belong to a department.</p><div class="field-row">'+
+        '<form id="add-category-form"><label for="new-cat">New category</label><div class="tax-row"><input id="new-cat" name="name" required maxlength="120" placeholder="Category name"><button type="submit" class="btn btn-primary btn-small">Add</button></div></form>'+
+        '<form id="add-department-form"><label for="new-dep">New department</label><div class="tax-row"><select name="categoryId" required aria-label="Category">'+catOpts+'</select><input id="new-dep" name="name" required maxlength="120" placeholder="Department name"><button type="submit" class="btn btn-primary btn-small">Add</button></div></form>'+
+      '</div>'+
+      '<form id="add-subdepartment-form" style="margin-top:14px"><label for="new-sub">New sub-department</label><div class="tax-row"><select id="tsub-category" data-taxon="category" data-taxon-prefix="tsub" aria-label="Category">'+catOpts+'</select><select id="tsub-department" name="departmentId" data-taxon="department" data-taxon-prefix="tsub" required disabled aria-label="Department"><option value="">Select a category first</option></select><input id="new-sub" name="name" required maxlength="120" placeholder="Sub-department name"><button type="submit" class="btn btn-primary btn-small">Add</button></div></form>'+
+      '</div>'+
+      '<div class="panel"><h2>Current list</h2>'+tree+'</div>');
+  }
+  function taxonomyImportModal(){state.taxCsv=null;state.taxPreview=null;modal('Import categories','<p class="muted" style="font-size:13px">Upload a UTF-8 CSV with these columns, in this order.</p><div class="table-wrap" style="margin-bottom:16px"><table><thead><tr><th>Category</th><th>Department Name</th><th>Sub-Department Name</th></tr></thead><tbody><tr><td>Beverages</td><td>Soft Drinks</td><td>Carbonated</td></tr></tbody></table></div><div class="dropzone">'+icon('upload')+'<br><label class="btn btn-primary file-label">Choose CSV file<input type="file" id="taxonomy-csv" accept=".csv,text/csv" hidden></label><p>Up to 5,000 rows · 1 MB maximum</p></div><p class="muted" style="font-size:12px">From Excel, choose <strong>Save As → CSV UTF-8</strong>. Existing entries are kept; new ones are added.</p><div id="taxonomy-import-result"></div>',true);}
+  async function taxonomyImportPreview(file){
+    if(file.size>1024*1024)throw new Error('Choose a CSV smaller than 1 MB.');
+    state.taxCsv=await file.text();state.taxPreview=await api('/taxonomy/import-preview',{method:'POST',body:{csv:state.taxCsv}});
+    const r=state.taxPreview;
+    modal('Review category import','<div class="import-summary"><div><strong>'+r.categories+'</strong>Categories</div><div><strong>'+r.departments+'</strong>Departments</div><div><strong>'+r.subdepartments+'</strong>Sub-departments</div></div><div class="table-wrap" style="max-height:350px"><table><thead><tr><th>Category</th><th>Department</th><th>Sub-department</th></tr></thead><tbody>'+r.rows.map(x=>'<tr><td>'+esc(x.category)+'</td><td>'+esc(x.department)+'</td><td>'+esc(x.subdepartment)+'</td></tr>').join('')+'</tbody></table></div>'+(r.total>r.rows.length?'<p class="muted" style="font-size:12px;margin-top:10px">Showing first '+r.rows.length+' of '+r.total+' rows.</p>':'')+'<div class="notice info" style="margin-top:14px">Existing entries are kept. New categories, departments and sub-departments are added.</div><div class="actions">'+button('Choose another file','taxonomy-import')+button('Import '+r.total+' rows','confirm-taxonomy-import','btn-yellow','check')+'</div>',true);
+  }
   async function newAudit(){
     if(state.creatingAudit){toast('Please wait for the current RS creation to finish.');return;}
-    modal('Create retail standard','<form id="audit-form" data-request-id="'+crypto.randomUUID()+'">'+field('Retail standard title','title','text','','required maxlength="150" placeholder="e.g. Holiday display execution"')+textarea('Instructions','instructions','','required maxlength="12000" placeholder="Explain what stores need to execute and photograph."')+field('Deadline · Philippine time','deadline','datetime-local','','required')+'<label class="checkbox"><input type="checkbox" name="allStores" id="all-stores" checked>Assign to all currently active stores</label><div id="audit-store-picker" hidden></div><div class="notice info">You can attach memo pictures after creating this standard. Duplicate clicks and retries will not create another RS.</div><button type="submit" class="btn btn-yellow">Create retail standard</button></form>');
+    await loadTaxonomy().catch(()=>{});
+    const hasCats=((state.taxonomy&&state.taxonomy.categories)||[]).length>0;
+    modal('Create retail standard','<form id="audit-form" data-request-id="'+crypto.randomUUID()+'">'+field('Retail standard title','title','text','','required maxlength="150" placeholder="e.g. Holiday display execution"')+textarea('Instructions','instructions','','required maxlength="12000" placeholder="Explain what stores need to execute and photograph."')+
+      (hasCats?taxonomySelects('rs'):'<div class="notice">No categories yet. '+(auditor()?'Add Category, Department and Sub-department on the <a href="#/categories">Categories</a> page (or import a CSV) before creating a retail standard.':'Ask RS Audit to set up categories first.')+'</div>')+
+      field('Deadline · Philippine time','deadline','datetime-local','','required')+'<label class="checkbox"><input type="checkbox" name="allStores" id="all-stores" checked>Assign to all currently active stores</label><div id="audit-store-picker" hidden></div><div class="notice info">You can attach memo pictures after creating this standard. Duplicate clicks and retries will not create another RS.</div>'+(hasCats?'<button type="submit" class="btn btn-yellow">Create retail standard</button>':'<a class="btn btn-yellow" href="#/categories">Go to Categories</a>')+'</form>');
   }
   function localDeadline(value){return new Date(new Date(value).getTime()+8*3600000).toISOString().slice(0,16);}
   async function editAudit(){
     const a=state.audit.audit,value=localDeadline(a.deadline);
-    modal('Edit retail standard','<form id="edit-audit-form" data-id="'+a.id+'" data-version="'+a.version+'" data-deadline-value="'+value+'" data-original-deadline="'+esc(a.deadline)+'">'+field('Retail standard title','title','text',a.title,'required maxlength="150"')+textarea('Instructions','instructions',a.instructions,'required maxlength="12000"')+field('Deadline · Philippine time','deadline','datetime-local',value,'required')+'<small class="muted">Store-specific correction deadlines stay unchanged.</small>'+
+    await loadTaxonomy().catch(()=>{});
+    modal('Edit retail standard','<form id="edit-audit-form" data-id="'+a.id+'" data-version="'+a.version+'" data-deadline-value="'+value+'" data-original-deadline="'+esc(a.deadline)+'">'+field('Retail standard title','title','text',a.title,'required maxlength="150"')+textarea('Instructions','instructions',a.instructions,'required maxlength="12000"')+taxonomySelects('ers',{categoryId:a.category_id,departmentId:a.department_id,subdepartmentId:a.subdepartment_id})+field('Deadline · Philippine time','deadline','datetime-local',value,'required')+'<small class="muted">Store-specific correction deadlines stay unchanged.</small>'+
       (state.audit.photos.length?'<div class="field" style="margin-top:22px"><label>Memo pictures</label><div class="photos memo-edit-photos">'+state.audit.photos.map(p=>'<div class="photo"><img data-photo-img="'+p.id+'" data-no-preview alt="'+esc(p.filename)+'" loading="lazy" style="cursor:default"><div><span title="'+esc(p.filename)+'">'+esc(p.filename)+'</span></div><label class="memo-removal"><input type="checkbox" name="removeMemoIds" value="'+p.id+'">Remove memo</label></div>').join('')+'</div><small>You can attach new memo pictures after saving.</small></div>':'')+
       '<div class="notice info" style="margin-top:20px">Changes apply to all assigned stores. Existing execution photos, submissions and review history are preserved. Use Assign stores to add more stores.</div><div class="actions"><button type="submit" class="btn btn-primary">Save changes</button>'+button('Cancel','close')+'</div></form>',true);
     await loadPhotos(state.audit.photos);
@@ -1062,7 +1228,7 @@ function frontend(brandAssets) {
   }
   async function auditDetail(auditId){
     const r=await api('/audits/'+auditId+'?page='+state.page),a=r.audit;state.audit=r;
-    shell('<a class="back" href="#/audits">'+icon('back')+'Retail standards</a>'+head(esc(a.title),'Deadline: '+esc(date(a.deadline))+' · Philippine time',(auditor()?button('Assign stores','assign-stores','', 'store'):'')+(reviewer()?button('Edit RS','edit-audit')+button('Delete RS','delete-audit','btn-danger'):''))+'<div class="panel"><div class="eyebrow" style="margin-bottom:15px">EXECUTION INSTRUCTIONS</div><p class="instructions">'+esc(a.instructions)+'</p><div class="panelhead" style="margin-top:25px"><h3 style="margin:0">Memo attachments</h3>'+(auditor()?button('Attach memo pictures','upload-memo','btn-small','upload'):'')+'</div><div class="photos" id="memo-photos">'+(r.photos.length?photoCards(r.photos,false):'<p class="muted" style="font-size:12px">No memo pictures attached.</p>')+'</div></div><div class="panel"><div class="panelhead"><div><h2>Store execution</h2><p>Review progress and open each store’s shared submission</p></div></div><div class="table-wrap"><table class="cards"><thead><tr><th>Store</th><th>Area</th><th>Status</th><th>Submission</th><th></th></tr></thead><tbody>'+r.assignments.map(s=>'<tr><td data-label="Store"><strong>'+esc(s.store_name)+'</strong><small>'+esc(s.store_code)+'</small></td><td data-label="Area">'+esc(s.area)+'</td><td data-label="Status">'+badge(s.status)+(s.status!=='verified'&&new Date(s.correction_deadline||a.deadline)<new Date()?' '+badge('overdue','Overdue'):'')+'</td><td data-label="Submission">'+esc(s.submitted_at?date(s.submitted_at):'Not yet submitted')+(s.correction_deadline?'<small>Correction due '+esc(date(s.correction_deadline))+'</small>':'')+'</td><td class="cell-action"><a class="btn btn-small" href="#/assignments/'+s.id+'">Open '+icon('arrow')+'</a></td></tr>').join('')+'</tbody></table></div>'+pager(state.page,r.total)+'</div>');setPagerLimits(state.page,r.total);loadPhotos(r.photos);
+    shell('<a class="back" href="#/audits">'+icon('back')+'Retail standards</a>'+head(esc(a.title),(a.category?esc(a.category)+' › '+esc(a.department)+' › '+esc(a.subdepartment)+' · ':'')+'Deadline: '+esc(date(a.deadline))+' · Posted '+esc(date(a.created_at))+' · Philippine time',(auditor()?button('Assign stores','assign-stores','', 'store'):'')+(reviewer()?button('Edit RS','edit-audit')+button('Delete RS','delete-audit','btn-danger'):''))+'<div class="panel"><div class="eyebrow" style="margin-bottom:15px">EXECUTION INSTRUCTIONS</div><p class="instructions">'+esc(a.instructions)+'</p><div class="panelhead" style="margin-top:25px"><h3 style="margin:0">Memo attachments</h3>'+(auditor()?button('Attach memo pictures','upload-memo','btn-small','upload'):'')+'</div><div class="photos" id="memo-photos">'+(r.photos.length?photoCards(r.photos,false):'<p class="muted" style="font-size:12px">No memo pictures attached.</p>')+'</div></div><div class="panel"><div class="panelhead"><div><h2>Store execution</h2><p>Review progress and open each store’s shared submission</p></div></div><div class="table-wrap"><table class="cards"><thead><tr><th>Store</th><th>Area</th><th>Status</th><th>Submission</th><th></th></tr></thead><tbody>'+r.assignments.map(s=>'<tr><td data-label="Store"><strong>'+esc(s.store_name)+'</strong><small>'+esc(s.store_code)+'</small></td><td data-label="Area">'+esc(s.area)+'</td><td data-label="Status">'+badge(s.status)+(s.status!=='verified'&&new Date(s.correction_deadline||a.deadline)<new Date()?' '+badge('overdue','Overdue'):'')+'</td><td data-label="Submission">'+esc(s.submitted_at?date(s.submitted_at):'Not yet submitted')+(s.correction_deadline?'<small>Correction due '+esc(date(s.correction_deadline))+'</small>':'')+'</td><td class="cell-action"><a class="btn btn-small" href="#/assignments/'+s.id+'">Open '+icon('arrow')+'</a></td></tr>').join('')+'</tbody></table></div>'+pager(state.page,r.total)+'</div>');setPagerLimits(state.page,r.total);loadPhotos(r.photos);
   }
   function photoCards(photos,remove){return photos.map(p=>'<div class="photo" data-photo="'+p.id+'"><img data-photo-img="'+p.id+'" alt="'+esc(p.filename)+'" loading="lazy"><div><span>'+esc(p.filename)+'</span>'+(remove?'<button data-action="remove-photo:'+p.id+'" aria-label="Remove '+esc(p.filename)+'">Remove</button>':'')+'</div></div>').join('');}
   async function openPhoto(photo){
@@ -1205,6 +1371,7 @@ function frontend(brandAssets) {
       else if(route==='audits')await audits();
       else if(route.startsWith('audits/'))await auditDetail(route.split('/')[1]);
       else if(route.startsWith('assignments/'))await assignmentDetail(route.split('/')[1]);
+      else if(auditor()&&route==='categories')await categoriesPage();
       else if(admin()&&route==='stores')await stores();
       else if(admin()&&route==='users')await users();
       else if(admin()&&route==='activity')await activity();
@@ -1235,13 +1402,16 @@ function frontend(brandAssets) {
       else if(form.id==='edit-audit-form'){
         const removeMemoIds=[...form.querySelectorAll('[name="removeMemoIds"]:checked')].map(input=>input.value);
         const deadline=data.deadline===form.dataset.deadlineValue?form.dataset.originalDeadline:toUTC(data.deadline);
-        await api('/audits/'+form.dataset.id,{method:'PATCH',body:{title:data.title,instructions:data.instructions,deadline,version:Number(form.dataset.version),removeMemoIds}});
+        await api('/audits/'+form.dataset.id,{method:'PATCH',body:{title:data.title,instructions:data.instructions,categoryId:data.categoryId,departmentId:data.departmentId,subdepartmentId:data.subdepartmentId,deadline,version:Number(form.dataset.version),removeMemoIds}});
         closeModal();await render();toast('RS updated. Existing store submissions and review history are preserved.');
       }
       else if(form.id==='comment-form'){await api('/assignments/'+state.assignment.assignment.id+'/comments',{method:'POST',body:data});await render();toast('Comment posted.');}
       else if(form.id==='review-form'){await api('/assignments/'+state.assignment.assignment.id+'/review',{method:'POST',body:{status:data.status,comment:data.comment,correctionDeadline:toUTC(data.deadline),version:state.assignment.assignment.version}});closeModal();await render();toast('Review saved.');}
       else if(form.id==='reopen-form'){await api('/assignments/'+state.assignment.assignment.id+'/reopen',{method:'POST',body:{deadline:toUTC(data.deadline),reason:data.comment}});closeModal();await render();toast('Submission reopened.');}
       else if(form.id==='assign-form'){await api('/audits/'+state.audit.audit.id+'/assign',{method:'POST',body:{storeIds}});closeModal();await render();toast('Stores assigned.');}
+      else if(form.id==='add-category-form'){await api('/taxonomy/categories',{method:'POST',body:{name:data.name}});state.taxonomy=null;await render();toast('Category added.');}
+      else if(form.id==='add-department-form'){await api('/taxonomy/departments',{method:'POST',body:{categoryId:data.categoryId,name:data.name}});state.taxonomy=null;await render();toast('Department added.');}
+      else if(form.id==='add-subdepartment-form'){await api('/taxonomy/subdepartments',{method:'POST',body:{departmentId:data.departmentId,name:data.name}});state.taxonomy=null;await render();toast('Sub-department added.');}
     }catch(e){errorIn(form,e);}finally{if(submit)submit.disabled=false;}
   });
   document.addEventListener('click',async event=>{
@@ -1257,6 +1427,8 @@ function frontend(brandAssets) {
       else if(action==='user-filter'){state.userFilter=value;state.page=1;await render();}
       else if(action==='page'){state.page=Math.max(1,Number(value));await render();}
       else if(action==='import')importModal();
+      else if(action==='taxonomy-import')taxonomyImportModal();
+      else if(action==='confirm-taxonomy-import'){target.disabled=true;const r=await api('/taxonomy/import',{method:'POST',body:{csv:state.taxCsv,digest:state.taxPreview.digest}});state.taxonomy=null;closeModal();toast('Imported '+r.categories+' categories, '+r.departments+' departments, '+r.subdepartments+' sub-departments.');await render();}
       else if(action==='add-store')storeModal();
       else if(action==='edit-store')storeModal(state.storeRows.find(s=>s.id===value));
       else if(action==='edit-user')await userModal(value);
@@ -1316,6 +1488,8 @@ function frontend(brandAssets) {
   });
   document.addEventListener('change',async event=>{
     try{
+      if(event.target.dataset&&event.target.dataset.taxon)onTaxonomyCascade(event.target);
+      if(event.target.id==='taxonomy-csv'&&event.target.files[0])await taxonomyImportPreview(event.target.files[0]);
       if(event.target.id==='store-csv'&&event.target.files[0])await importPreview(event.target.files[0]);
       if(['photo-files','camera-file'].includes(event.target.id)&&event.target.files.length)await uploadFiles([...event.target.files]);
       if(event.target.id==='role'&&document.getElementById('register')){const role=event.target.value;document.getElementById('registration-stores').hidden=role==='RS Audit';document.querySelectorAll('#store-picker input').forEach(input=>{input.type=role==='Area Manager'?'checkbox':'radio';input.checked=false;});document.getElementById('store-search').value='';document.querySelectorAll('#store-picker label').forEach(label=>{label.hidden=false;});}
