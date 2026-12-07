@@ -867,8 +867,12 @@ async function sanitizeUpload(p) {
     const image = sharp(input,{limitInputPixels:25000000,animated:false,failOn:'error'});
     const metadata = await image.metadata();
     if(!['jpeg','webp','png'].includes(metadata.format)||metadata.pages>1) fail(400,'Unsupported image content.');
-    output = await image.rotate().resize({width:p.max_bytes>config.standardBytes?2400:1600,height:p.max_bytes>config.standardBytes?2400:1600,fit:'inside',withoutEnlargement:true}).webp({quality:85}).toBuffer();
-    if(output.length>p.max_bytes) output = await sharp(output).webp({quality:65}).toBuffer();
+    const side=p.max_bytes>config.standardBytes?2400:1600;
+    // Downscaling plus the device-side WebP pass soften fine detail (shelf labels, price tags).
+    // A light sharpen restores clarity; clone() branches the pipeline so each encode starts clean.
+    const pipeline=image.rotate().resize({width:side,height:side,fit:'inside',withoutEnlargement:true}).sharpen({sigma:0.7});
+    output = await pipeline.clone().webp({quality:86}).toBuffer();
+    if(output.length>p.max_bytes) output = await pipeline.clone().webp({quality:70}).toBuffer();
     if(output.length>p.max_bytes) fail(400,'Photo is still too large. Try standard compression again.');
   } catch(e) { if(e.status) throw e; fail(400,'Image could not be decoded. Choose a valid photo.'); }
   return output;
@@ -890,7 +894,7 @@ app.post('/api/photos/:id/complete', async (req,res) => {
   if(Date.now()-new Date(pending.created_at).getTime()>3600000) fail(410,'Upload expired. Select the photo again.');
   const output=await sanitizeUpload(pending);
   // Photo grids load this small copy; the full photo loads only when opened.
-  const thumb=await sharp(output).resize({width:480,height:480,fit:'inside',withoutEnlargement:true}).webp({quality:70}).toBuffer();
+  const thumb=await sharp(output).resize({width:560,height:560,fit:'inside',withoutEnlargement:true}).sharpen({sigma:0.6}).webp({quality:78}).toBuffer();
   // Each attempt writes its own key, so a late duplicate cannot overwrite an accepted photo.
   const key=pending.object_key.replace(/\.webp$/,'-'+crypto.randomBytes(8).toString('hex')+'.webp');
   const thumbKey=thumbKeyFor(key);
@@ -1400,13 +1404,13 @@ function frontend(brandAssets) {
   async function showUpload(kind){
     loadCompression().catch(()=>{});
     const auditId=kind==='memo'?state.audit.audit.id:state.assignment.assignment.audit_id;
-    modal(kind==='memo'?'Attach memo pictures':'Add execution photos','<p class="muted" style="font-size:13px">Photos are compressed on this device, previewed, then uploaded securely.</p><label class="checkbox"><input type="checkbox" id="detail-quality">Detail mode · up to 2400px / 2 MB per photo</label><div class="dropzone">'+icon('upload')+'<br><label class="btn btn-primary file-label">Choose pictures<input id="photo-files" type="file" accept="image/*" multiple hidden></label> <label class="btn file-label">Take a photo<input id="camera-file" type="file" accept="image/*" capture="environment" hidden></label><p>Standard mode: up to 1600px / 500 KB · aim for 200–300 KB</p></div><div id="upload-list" aria-live="polite"></div><div class="actions">'+button('Done','upload-done','btn-yellow')+'</div>');state.upload={kind,auditId,assignmentId:kind==='execution'?state.assignment.assignment.id:null,busy:false};
+    modal(kind==='memo'?'Attach memo pictures':'Add execution photos','<p class="muted" style="font-size:13px">Photos are compressed on this device, previewed, then uploaded securely.</p><label class="checkbox"><input type="checkbox" id="detail-quality">Detail mode · up to 2400px / 2 MB per photo</label><div class="dropzone">'+icon('upload')+'<br><label class="btn btn-primary file-label">Choose pictures<input id="photo-files" type="file" accept="image/*" multiple hidden></label> <label class="btn file-label">Take a photo<input id="camera-file" type="file" accept="image/*" capture="environment" hidden></label><p>Standard mode: up to 1600px / 500 KB · aim for 350–450 KB</p></div><div id="upload-list" aria-live="polite"></div><div class="actions">'+button('Done','upload-done','btn-yellow')+'</div>');state.upload={kind,auditId,assignmentId:kind==='execution'?state.assignment.assignment.id:null,busy:false};
   }
   function compressJob(job,detail){
     if(job.filePromise)return job.filePromise;
     job.filePromise=(async()=>{
       const compressImage=await loadCompression();
-      job.file=await compressImage(job.original,{maxSizeMB:detail?1.8:.29,maxWidthOrHeight:detail?2400:1600,useWebWorker:true,maxIteration:detail?10:8,initialQuality:.8,fileType:'image/webp',preserveExif:false,libURL:location.origin+'/compression.js',onProgress:p=>{if(job.onProgress)job.onProgress(p);}});
+      job.file=await compressImage(job.original,{maxSizeMB:detail?1.8:.45,maxWidthOrHeight:detail?2400:1600,useWebWorker:true,maxIteration:detail?10:8,initialQuality:detail?.82:.86,fileType:'image/webp',preserveExif:false,libURL:location.origin+'/compression.js',onProgress:p=>{if(job.onProgress)job.onProgress(p);}});
       return job.file;
     })().catch(e=>{job.filePromise=null;throw e;});
     return job.filePromise;
@@ -1510,7 +1514,7 @@ function frontend(brandAssets) {
       ['Done, or clean up','RS Audit','Verified standards stay as the record. <strong>Delete</strong> hides a standard but keeps its history (restorable from Deleted RS). <strong>Delete permanently</strong> removes it and its photos for good.']];
     const stepHTML='<div class="guide-steps">'+steps.map((s,i)=>'<div class="guide-step"><div class="gnum">'+(i+1)+'</div><div><h3>'+esc(s[0])+'<span class="who">'+esc(s[1])+'</span></h3><p>'+s[2]+'</p></div></div>').join('')+'</div>';
     const ptable=(title,rows)=>'<h3 class="param-title">'+title+'</h3><div class="table-wrap"><table><tbody>'+rows.map(r=>'<tr><th class="param-key">'+r[0]+'</th><td>'+r[1]+'</td></tr>').join('')+'</tbody></table></div>';
-    const params=ptable('Photos',[['Standard photo','Up to 1600 px · ~200–300 KB target · 500 KB max'],['Detail photo','Up to 2400 px · 2 MB max'],['Original file','Up to 25 MB before compression'],['Formats','JPEG, WebP or PNG · stored as WebP with auto thumbnails']])
+    const params=ptable('Photos',[['Standard photo','Up to 1600 px · ~350–450 KB target · 500 KB max'],['Detail photo','Up to 2400 px · 2 MB max'],['Original file','Up to 25 MB before compression'],['Formats','JPEG, WebP or PNG · stored as WebP with auto thumbnails']])
       +ptable('Text &amp; structure',[['RS title','Up to 150 characters'],['Instructions','Up to 12,000 characters'],['Taxonomy','One Category, one Department and one Sub-department per standard'],['Category CSV','Columns: Category, Department Name, Sub-Department Name · 1–5,000 rows · each name ≤120 chars'],['Store CSV','Columns: Area, Store ID, Store Name · matching Store IDs update, omitted stores kept']])
       +ptable('Time &amp; deadlines',[['Time zone','Philippine time (Asia/Manila) throughout'],['Execution deadline','Set when the standard is created'],['Correction deadline','Optional · set by RS Audit when correcting or reopening'],['Late tagging','Submissions after the deadline are allowed and tagged Late · Nd Nh']])
       +ptable('Workflow',[['Standards list','12 per page'],['New accounts','Self-register, then wait for Regional Manager approval'],['Deletion','Delete = reversible (history kept) · Delete permanently = RS Audit, irreversible']]);
